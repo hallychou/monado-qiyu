@@ -208,8 +208,9 @@ compositor_predict_frame(struct xrt_compositor *xc,
 	comp_target_allocate_frame(c->target, &frame_id);
 
 	if (c->xdev != NULL && c->xdev->supported.compositor_info) {
+		struct xrt_device_compositor_mode xdev_mode = {.frame_interval_ns = c->frame_interval_ns};
 		struct xrt_device_compositor_info xdev_comp_info = {0};
-		xrt_result_t xret = xrt_device_get_compositor_info(c->xdev, &c->xdev_compositor_mode, &xdev_comp_info);
+		xrt_result_t xret = xrt_device_get_compositor_info(c->xdev, &xdev_mode, &xdev_comp_info);
 		if (xret == XRT_SUCCESS && xdev_comp_info.has_first_pixel_out_to_photons &&
 		    xdev_comp_info.first_pixel_out_to_photons_ns) {
 			comp_target_update_present_offset(c->target, frame_id,
@@ -413,7 +414,6 @@ compositor_request_display_refresh_rate(struct xrt_compositor *xc, float display
 		// Assume refresh rate change is immediate
 		if (result == XRT_SUCCESS) {
 			c->frame_interval_ns = U_TIME_1S_IN_NS / display_refresh_rate_hz;
-			c->xdev_compositor_mode.frame_interval_ns = c->frame_interval_ns;
 		}
 		return result;
 	}
@@ -1152,7 +1152,6 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 	chl_scratch_init(&c->scratch);
 
 	c->frame_interval_ns = c->settings.nominal_frame_interval_ns;
-	c->xdev_compositor_mode.frame_interval_ns = c->frame_interval_ns;
 
 	c->last_frame_time_ns = os_monotonic_get_ns();
 
