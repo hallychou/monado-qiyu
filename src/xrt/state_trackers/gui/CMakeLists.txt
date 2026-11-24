@@ -25,6 +25,8 @@ add_library(
 	gui_var_render.h
 	gui_var_views.c
 	gui_var_views.h
+	gui_var_window_picker.c
+	gui_var_window_picker.h
 	gui_widget_native_images.c
 	gui_widget_native_images.h
 	gui_window_record.c
