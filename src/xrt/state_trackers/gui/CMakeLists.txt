@@ -12,6 +12,8 @@ add_library(
 	gui_common.h
 	gui_draw.c
 	gui_draw.h
+	gui_draw_var.c
+	gui_draw_var.h
 	gui_imgui.h
 	gui_ogl.c
 	gui_ogl.h
