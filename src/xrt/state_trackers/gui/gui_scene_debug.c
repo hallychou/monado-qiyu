@@ -97,6 +97,8 @@ struct debug_scene
 	struct gui_var_finder *finder;
 
 	struct curated_state cs;
+
+	struct gui_scale_controls scale_controls;
 };
 
 DEBUG_GET_ONCE_BOOL_OPTION(curated_gui, "XRT_CURATED_GUI", false)
@@ -120,6 +122,7 @@ advanced_scene_render(struct debug_scene *ds, struct gui_program *p)
 
 	igBegin("Advanced UI", NULL, 0);
 	igCheckbox("Show advanced UI", &g_show_advanced_gui);
+	gui_program_render_scale_controls(p, &ds->scale_controls);
 	igEnd();
 }
 
@@ -206,6 +209,7 @@ curated_render(struct debug_scene *ds, struct gui_program *p)
 		if (igBeginTabItem("Main", NULL, 0)) {
 			DRAW(ipc_running);
 			igCheckbox("Show advanced UI", &g_show_advanced_gui);
+			gui_program_render_scale_controls(p, &ds->scale_controls);
 			igEndTabItem();
 		}
 
