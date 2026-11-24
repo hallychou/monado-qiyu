@@ -153,7 +153,11 @@ sdl2_window_init(struct u_debug_gui *p)
 	gui_scene_manager_init(&p->base);
 
 	// Start the scene.
-	gui_scene_debug(&p->base);
+	if (p->udgci.create_scene != NULL) {
+		p->udgci.create_scene(&p->base);
+	} else {
+		gui_scene_debug(&p->base);
+	}
 
 	// Set imgui interface scale percentage
 	p->gui_scale = 1.0f; // Fallback (default) value

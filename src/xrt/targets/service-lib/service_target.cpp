@@ -145,6 +145,7 @@ private:
 	        {
 	            .window_title = "Monado Android Service",
 	            .open = U_DEBUG_GUI_OPEN_NEVER,
+	            .create_scene = nullptr,
 	        },
 	    .exit_on_disconnect = false,
 	    .no_stdin = false,
