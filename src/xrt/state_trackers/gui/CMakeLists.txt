@@ -21,6 +21,8 @@ add_library(
 	gui_scene.cpp
 	gui_scene_debug.c
 	gui_stb.c
+	gui_var_render.c
+	gui_var_render.h
 	gui_var_views.c
 	gui_var_views.h
 	gui_widget_native_images.c
