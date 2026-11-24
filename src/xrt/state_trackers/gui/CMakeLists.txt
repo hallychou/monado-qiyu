@@ -18,6 +18,7 @@ add_library(
 	gui_ogl.c
 	gui_ogl.h
 	gui_ogl_sink.c
+	gui_scale.c
 	gui_scene.cpp
 	gui_scene_debug.c
 	gui_stb.c
