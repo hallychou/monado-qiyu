@@ -21,6 +21,8 @@ add_library(
 	gui_scene.cpp
 	gui_scene_debug.c
 	gui_stb.c
+	gui_var_finder.cpp
+	gui_var_finder.h
 	gui_var_render.c
 	gui_var_render.h
 	gui_var_views.c
@@ -40,6 +42,7 @@ target_link_libraries(
 		aux_util_sink
 		aux_os
 		aux_ogl
+		aux_glue
 		xrt-external-imgui
 	)
 target_include_directories(st_gui_base INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/..)
