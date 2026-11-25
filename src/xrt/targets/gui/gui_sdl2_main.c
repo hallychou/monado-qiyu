@@ -1,4 +1,5 @@
 // Copyright 2019, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -63,11 +64,11 @@ main(int argc, char **argv)
 	// Main loop.
 	gui_sdl2_imgui_loop(&p);
 
+	// Scenes can hold frames from the devices, destroy them first.
+	gui_scene_manager_destroy(&p.base);
+
 	// Clean up after us.
 	gui_prober_teardown(&p.base);
-
-	// All scenes should be destroyed by now.
-	gui_scene_manager_destroy(&p.base);
 
 	// Final close.
 	gui_sdl2_quit(&p);

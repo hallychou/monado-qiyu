@@ -78,6 +78,11 @@ oxr_instance_destroy(struct oxr_logger *log, struct oxr_handle_base *hb)
 {
 	struct oxr_instance *inst = (struct oxr_instance *)hb;
 
+#ifdef XRT_FEATURE_CLIENT_DEBUG_GUI
+	// Holds frames from the compositor and devices, stop it before they go.
+	u_debug_gui_stop(&inst->debug_ui);
+#endif
+
 	// Does a null-ptr check.
 	xrt_syscomp_destroy(&inst->system.xsysc);
 
@@ -113,10 +118,6 @@ oxr_instance_destroy(struct oxr_logger *log, struct oxr_handle_base *hb)
 	xrt_system_devices_destroy(&inst->system.xsysd);
 	xrt_app_system_destroy(&inst->system.xasys);
 	xrt_system_destroy(&inst->system.xsys);
-
-#ifdef XRT_FEATURE_CLIENT_DEBUG_GUI
-	u_debug_gui_stop(&inst->debug_ui);
-#endif
 
 	xrt_app_instance_destroy(&inst->xainst);
 
