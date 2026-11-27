@@ -8,6 +8,7 @@
  */
 
 #include "android_load_class.hpp"
+#include "android_load_class.h"
 
 #include "util/u_logging.h"
 
@@ -18,11 +19,55 @@
 #include "jni.h"
 
 #include <dlfcn.h>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 
 using wrap::android::content::Context;
 using wrap::android::content::pm::ApplicationInfo;
 using wrap::android::content::pm::PackageManager;
 using wrap::dalvik::system::DexClassLoader;
+
+namespace {
+
+jclass
+get_cached_runtime_class(JavaVM *vm, jobject application_context, const char *class_name)
+{
+	if (vm == nullptr || application_context == nullptr || class_name == nullptr) {
+		U_LOG_E("Invalid arguments for loading runtime Java class");
+		return nullptr;
+	}
+
+	jni::init(vm);
+	static std::mutex cache_mutex;
+	static std::unordered_map<std::string, jclass> cache;
+	std::lock_guard<std::mutex> lock(cache_mutex);
+	auto it = cache.find(class_name);
+	if (it != cache.end()) {
+		return it->second;
+	}
+
+	auto clazz = xrt::auxiliary::android::loadClassFromRuntimeApk(application_context, class_name);
+	if (clazz.isNull()) {
+		return nullptr;
+	}
+	JNIEnv *env = jni::env();
+	if (env == nullptr) {
+		U_LOG_E("Could not access Java environment while loading runtime class %s", class_name);
+		return nullptr;
+	}
+	jclass global_class = static_cast<jclass>(env->NewGlobalRef(clazz.object().getHandle()));
+	if (global_class == nullptr || env->ExceptionCheck()) {
+		env->ExceptionDescribe();
+		env->ExceptionClear();
+		U_LOG_E("Could not retain runtime Java class %s", class_name);
+		return nullptr;
+	}
+	cache.emplace(class_name, global_class);
+	return global_class;
+}
+
+} // namespace
 
 namespace xrt::auxiliary::android {
 
@@ -51,6 +96,22 @@ getRuntimeSourceDir()
 	}
 
 	return dir;
+}
+
+static std::string
+getRuntimeNativeLibraryDir()
+{
+	Dl_info info{};
+	if (!dladdr((void *)&getRuntimeSourceDir, &info)) {
+		return {};
+	}
+
+	std::string path = info.dli_fname;
+	const size_t separator = path.find_last_of('/');
+	if (separator == std::string::npos) {
+		return {};
+	}
+	return path.substr(0, separator);
 }
 
 ApplicationInfo
@@ -133,11 +194,15 @@ loadClassFromPackage(ApplicationInfo applicationInfo, jobject application_contex
 	}
 }
 
-wrap::java::lang::Class
-loadClassFromApk(jobject application_context, const char *apk_path, const char *clazz_name)
+static wrap::java::lang::Class
+loadClassFromApkWithNativePath(jobject application_context,
+                               const char *apk_path,
+                               const char *clazz_name,
+                               const std::string &native_search_path)
 {
 	Context context = Context{application_context}.getApplicationContext();
-	DexClassLoader classLoader = DexClassLoader::construct(apk_path, "", context.getClassLoader().object());
+	DexClassLoader classLoader =
+	    DexClassLoader::construct(apk_path, native_search_path, context.getClassLoader().object());
 	try {
 		auto loadedClass = classLoader.loadClass(std::string(clazz_name));
 		if (loadedClass.isNull()) {
@@ -153,6 +218,12 @@ loadClassFromApk(jobject application_context, const char *apk_path, const char *
 }
 
 wrap::java::lang::Class
+loadClassFromApk(jobject application_context, const char *apk_path, const char *clazz_name)
+{
+	return loadClassFromApkWithNativePath(application_context, apk_path, clazz_name, "");
+}
+
+wrap::java::lang::Class
 loadClassFromRuntimeApk(jobject application_context, const char *clazz_name)
 {
 	if (!application_context) {
@@ -160,11 +231,173 @@ loadClassFromRuntimeApk(jobject application_context, const char *clazz_name)
 		return {};
 	}
 
-	std::string runtimeApkPath = getRuntimeSourceDir() + "/base.apk";
-	return loadClassFromApk(application_context, runtimeApkPath.c_str(), clazz_name);
+	const std::string runtime_source_dir = getRuntimeSourceDir();
+	const std::string native_library_dir = getRuntimeNativeLibraryDir();
+	if (runtime_source_dir.empty() || native_library_dir.empty()) {
+		U_LOG_E("Could not determine runtime APK or native library path for class %s", clazz_name);
+		return {};
+	}
+
+	const std::string runtime_apk_path = runtime_source_dir + "/base.apk";
+	return loadClassFromApkWithNativePath(
+	    application_context, runtime_apk_path.c_str(), clazz_name, native_library_dir);
 }
 
 } // namespace xrt::auxiliary::android
+
+
+extern "C" jclass
+android_get_runtime_class(struct _JavaVM *vm, void *application_context, const char *class_name)
+{
+	return get_cached_runtime_class(static_cast<JavaVM *>(vm), static_cast<jobject>(application_context), class_name);
+}
+
+extern "C" jclass
+android_get_activity_class(struct _JavaVM *vm, void *activity, const char *class_name)
+{
+	if (vm == nullptr || activity == nullptr || class_name == nullptr) {
+		U_LOG_E("Invalid arguments for loading a class from the Activity ClassLoader");
+		return nullptr;
+	}
+	jni::init(vm);
+	JNIEnv *env = jni::env();
+	if (env == nullptr) {
+		U_LOG_E("Could not access Java environment while loading Activity class %s", class_name);
+		return nullptr;
+	}
+	jclass activity_class = env->GetObjectClass(static_cast<jobject>(activity));
+	if (activity_class == nullptr || env->ExceptionCheck()) {
+		env->ExceptionDescribe();
+		env->ExceptionClear();
+		U_LOG_E("Could not inspect Activity while loading class %s", class_name);
+		return nullptr;
+	}
+	jmethodID get_class_loader = env->GetMethodID(activity_class, "getClassLoader", "()Ljava/lang/ClassLoader;");
+	if (get_class_loader == nullptr || env->ExceptionCheck()) {
+		env->ExceptionDescribe();
+		env->ExceptionClear();
+		U_LOG_E("Could not get Activity ClassLoader");
+		env->DeleteLocalRef(activity_class);
+		return nullptr;
+	}
+	jobject class_loader = env->CallObjectMethod(static_cast<jobject>(activity), get_class_loader);
+	if (class_loader == nullptr || env->ExceptionCheck()) {
+		env->ExceptionDescribe();
+		env->ExceptionClear();
+		U_LOG_E("Could not obtain Activity ClassLoader");
+		env->DeleteLocalRef(activity_class);
+		return nullptr;
+	}
+	jclass loader_class = env->FindClass("java/lang/ClassLoader");
+	jmethodID load_class = loader_class == nullptr ? nullptr
+	                                              : env->GetMethodID(loader_class, "loadClass",
+	                                                                 "(Ljava/lang/String;)Ljava/lang/Class;");
+	jstring name = env->NewStringUTF(class_name);
+	jobject clazz = load_class == nullptr || name == nullptr
+	                    ? nullptr
+	                    : env->CallObjectMethod(class_loader, load_class, name);
+	if (clazz == nullptr || env->ExceptionCheck()) {
+		env->ExceptionDescribe();
+		env->ExceptionClear();
+		U_LOG_E("Could not load class %s from Activity ClassLoader", class_name);
+	}
+	jclass global_class = clazz == nullptr ? nullptr : static_cast<jclass>(env->NewGlobalRef(clazz));
+	if (name != nullptr) {
+		env->DeleteLocalRef(name);
+	}
+	if (clazz != nullptr) {
+		env->DeleteLocalRef(clazz);
+	}
+	if (loader_class != nullptr) {
+		env->DeleteLocalRef(loader_class);
+	}
+	if (class_loader != nullptr) {
+		env->DeleteLocalRef(class_loader);
+	}
+	env->DeleteLocalRef(activity_class);
+	return global_class;
+}
+
+extern "C" bool
+android_call_runtime_activity_boolean_method(struct _JavaVM *vm,
+                                             void *application_context,
+                                             const char *class_name,
+                                             const char *method_name,
+                                             void *activity,
+                                             bool *out_result)
+{
+	if (out_result != nullptr) {
+		*out_result = false;
+	}
+	if (vm == nullptr || application_context == nullptr || class_name == nullptr || method_name == nullptr ||
+	    activity == nullptr || out_result == nullptr) {
+		U_LOG_E("Invalid arguments for loading runtime Java class %s", class_name ? class_name : "(null)");
+		return false;
+	}
+
+	jni::init(vm);
+	struct CachedMethod
+	{
+		jclass clazz;
+		jmethodID method;
+	};
+	static std::mutex cache_mutex;
+	static std::unordered_map<std::string, CachedMethod> cache;
+	const std::string key = std::string(class_name) + "#" + method_name;
+	CachedMethod cached{};
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex);
+		auto it = cache.find(key);
+		if (it == cache.end()) {
+			jclass global_class = get_cached_runtime_class(
+			    static_cast<JavaVM *>(vm), static_cast<jobject>(application_context), class_name);
+			if (global_class == nullptr) {
+				return false;
+			}
+			JNIEnv *env = jni::env();
+			jmethodID method = env->GetStaticMethodID(
+			    global_class, method_name, "(Landroid/app/Activity;Ljava/lang/String;)Z");
+			if (method == nullptr || env->ExceptionCheck()) {
+				env->ExceptionDescribe();
+				env->ExceptionClear();
+				U_LOG_E("Could not find static Activity method %s on runtime class %s", method_name, class_name);
+				return false;
+			}
+			it = cache.emplace(key, CachedMethod{global_class, method}).first;
+		}
+		cached = it->second;
+	}
+
+	JNIEnv *env = jni::env();
+	if (env == nullptr) {
+		U_LOG_E("Could not access Java environment while invoking runtime class %s", class_name);
+		return false;
+	}
+
+	const std::string native_library_dir = xrt::auxiliary::android::getRuntimeNativeLibraryDir();
+	if (native_library_dir.empty()) {
+		U_LOG_E("Could not determine Runtime native library directory");
+		return false;
+	}
+	jstring native_library_dir_string = env->NewStringUTF(native_library_dir.c_str());
+	if (native_library_dir_string == nullptr || env->ExceptionCheck()) {
+		env->ExceptionDescribe();
+		env->ExceptionClear();
+		U_LOG_E("Could not create Runtime native library directory string");
+		return false;
+	}
+	const jboolean result = env->CallStaticBooleanMethod(
+	    cached.clazz, cached.method, static_cast<jobject>(activity), native_library_dir_string);
+	env->DeleteLocalRef(native_library_dir_string);
+	if (env->ExceptionCheck()) {
+		env->ExceptionDescribe();
+		env->ExceptionClear();
+		U_LOG_E("Static method %s on runtime class %s failed", method_name, class_name);
+		return false;
+	}
+	*out_result = result == JNI_TRUE;
+	return true;
+}
 
 
 void *

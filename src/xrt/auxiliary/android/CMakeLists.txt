@@ -24,6 +24,7 @@ add_library(
 	android_lifecycle_callbacks.cpp
 	android_lifecycle_callbacks.h
 	android_load_class.cpp
+	android_load_class.h
 	android_load_class.hpp
 	android_looper.cpp
 	android_looper.h

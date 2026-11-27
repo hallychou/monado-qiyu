@@ -15,7 +15,7 @@
 void
 vk_name_object(struct vk_bundle *vk, VkObjectType type, uint64_t object, const char *name)
 {
-	if (!vk->has_EXT_debug_utils) {
+	if (!vk->has_EXT_debug_utils || vk->vkSetDebugUtilsObjectNameEXT == NULL) {
 		return;
 	}
 
@@ -44,7 +44,7 @@ vk_name_object(struct vk_bundle *vk, VkObjectType type, uint64_t object, const c
 void
 vk_cmd_insert_label(struct vk_bundle *vk, VkCommandBuffer cmd_buffer, const char *name)
 {
-	if (!vk->has_EXT_debug_utils) {
+	if (!vk->has_EXT_debug_utils || vk->vkCmdInsertDebugUtilsLabelEXT == NULL) {
 		return;
 	}
 

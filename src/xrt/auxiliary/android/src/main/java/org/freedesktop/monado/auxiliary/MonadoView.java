@@ -21,6 +21,7 @@ import android.view.Display;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 import androidx.annotation.GuardedBy;
 import androidx.annotation.Keep;
 import androidx.annotation.NonNull;
@@ -39,6 +40,7 @@ public class MonadoView extends SurfaceView
     public int format = -1;
 
     private NativeCounterpart nativeCounterpart;
+    private FrameLayout windowContainer;
 
     @GuardedBy("currentSurfaceHolderSync") @Nullable private SurfaceHolder currentSurfaceHolder = null;
 
@@ -102,13 +104,20 @@ public class MonadoView extends SurfaceView
             @NonNull final Context context,
             @NonNull MonadoView view,
             @NonNull WindowManager.LayoutParams lp) {
+        FrameLayout container = new FrameLayout(context);
+        container.addView(
+                view,
+                new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        view.windowContainer = container;
+
         Handler handler = new Handler(Looper.getMainLooper());
         handler.post(
                 () -> {
                     Log.d(TAG, "Start adding view to window");
                     WindowManager wm =
                             (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
-                    wm.addView(view, lp);
+                    wm.addView(container, lp);
 
                     SystemUiController systemUiController = new SystemUiController(view);
                     systemUiController.hide();
@@ -129,7 +138,7 @@ public class MonadoView extends SurfaceView
                     WindowManager wm =
                             (WindowManager)
                                     view.getContext().getSystemService(Context.WINDOW_SERVICE);
-                    wm.removeView(view);
+                    wm.removeView(view.windowContainer);
                 });
     }
 

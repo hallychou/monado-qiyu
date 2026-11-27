@@ -1,0 +1,288 @@
+// Copyright 2026, Monado contributors.
+// SPDX-License-Identifier: BSL-1.0
+
+#include <jni.h>
+
+#include <android/log.h>
+
+#include <dlfcn.h>
+#include <string.h>
+#include <vector>
+
+#include "QiyuApi.h"
+
+namespace {
+
+struct QiyuApi
+{
+	void *api_library = nullptr;
+	void *core_library = nullptr;
+	decltype(&qiyu_Init) init = nullptr;
+	decltype(&qiyu_Release) release = nullptr;
+	decltype(&qiyu_StartVR) start_vr = nullptr;
+	decltype(&qiyu_EndVR) end_vr = nullptr;
+	decltype(&qiyu_GetDeviceInfo) get_device_info = nullptr;
+	decltype(&qiyu_PredictDisplayTime) predict_display_time = nullptr;
+	decltype(&qiyu_PredictHeadPose) predict_head_pose = nullptr;
+	decltype(&qiyu_IsControllerInit) is_controller_init = nullptr;
+	decltype(&qiyu_GetControllerData) get_controller_data = nullptr;
+};
+
+QiyuApi g_api;
+jobject g_activity = nullptr;
+
+template<typename T>
+bool
+load_symbol(void *handle, const char *name, T *out_function)
+{
+	*out_function = reinterpret_cast<T>(dlsym(handle, name));
+	if (*out_function == nullptr) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Missing SDK symbol %s: %s", name, dlerror());
+		return false;
+	}
+	return true;
+}
+
+bool
+load_qiyu_api()
+{
+	if (g_api.api_library != nullptr) {
+		return true;
+	}
+	g_api.api_library = dlopen("libqiyuapi.so", RTLD_NOW | RTLD_NOLOAD);
+	g_api.core_library = dlopen("libqiyivrsdkcore.so", RTLD_NOW | RTLD_NOLOAD);
+	if (g_api.api_library == nullptr || g_api.core_library == nullptr) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Qiyu SDK libraries were not loaded by Runtime: %s",
+		                    dlerror());
+		return false;
+	}
+	return load_symbol(g_api.api_library, "qiyu_Init", &g_api.init) &&
+	       load_symbol(g_api.api_library, "qiyu_Release", &g_api.release) &&
+	       load_symbol(g_api.api_library, "qiyu_StartVR", &g_api.start_vr) &&
+	       load_symbol(g_api.api_library, "qiyu_EndVR", &g_api.end_vr) &&
+	       load_symbol(g_api.api_library, "qiyu_GetDeviceInfo", &g_api.get_device_info) &&
+	       load_symbol(g_api.api_library, "qiyu_PredictDisplayTime", &g_api.predict_display_time) &&
+	       load_symbol(g_api.api_library, "qiyu_PredictHeadPose", &g_api.predict_head_pose) &&
+	       load_symbol(g_api.api_library, "qiyu_IsControllerInit", &g_api.is_controller_init) &&
+	       load_symbol(g_api.api_library, "qiyu_GetControllerData", &g_api.get_controller_data);
+}
+
+bool
+register_qiyu_plugin_natives(JNIEnv *env)
+{
+	if (g_api.core_library == nullptr) {
+		return false;
+	}
+
+	JNINativeMethod methods[] = {
+	    {const_cast<char *>("sxrRecenter"),
+	     const_cast<char *>("()V"),
+	     dlsym(g_api.core_library, "Java_com_qiyi_qiyivrsdkcore_AndroidPlugin_sxrRecenter")},
+	    {const_cast<char *>("updateBoundaryPoints"),
+	     const_cast<char *>("([F)V"),
+	     dlsym(g_api.core_library, "Java_com_qiyi_qiyivrsdkcore_AndroidPlugin_updateBoundaryPoints")},
+	    {const_cast<char *>("onBoundaryChanged"),
+	     const_cast<char *>("(I)V"),
+	     dlsym(g_api.core_library, "Java_com_qiyi_qiyivrsdkcore_AndroidPlugin_onBoundaryChanged")},
+	    {const_cast<char *>("onIPDChanged"),
+	     const_cast<char *>("(I)V"),
+	     dlsym(g_api.core_library, "Java_com_qiyi_qiyivrsdkcore_AndroidPlugin_onIPDChanged")},
+	    {const_cast<char *>("setNativeAssetManager"),
+	     const_cast<char *>("(Landroid/content/res/AssetManager;)V"),
+	     dlsym(g_api.core_library, "Java_com_qiyi_qiyivrsdkcore_AndroidPlugin_setNativeAssetManager")},
+	};
+	for (const JNINativeMethod &method : methods) {
+		if (method.fnPtr == nullptr) {
+			__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Missing AndroidPlugin native method %s",
+			                    method.name);
+			return false;
+		}
+	}
+
+	jclass plugin_class = env->FindClass("com/qiyi/qiyivrsdkcore/AndroidPlugin");
+	if (plugin_class == nullptr || env->ExceptionCheck()) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Could not load AndroidPlugin from Runtime loader");
+		env->ExceptionClear();
+		return false;
+	}
+	const jint result = env->RegisterNatives(plugin_class, methods, sizeof(methods) / sizeof(methods[0]));
+	env->DeleteLocalRef(plugin_class);
+	if (result != JNI_OK || env->ExceptionCheck()) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Could not register AndroidPlugin native methods");
+		env->ExceptionClear();
+		return false;
+	}
+	return true;
+}
+
+jboolean
+native_initialize(JNIEnv *env, jclass, jobject activity)
+{
+	JavaVM *vm = nullptr;
+	if (activity == nullptr || env->GetJavaVM(&vm) != JNI_OK || vm == nullptr) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Invalid arguments to initialize Qiyu SDK");
+		return JNI_FALSE;
+	}
+	if (!load_qiyu_api()) {
+		return JNI_FALSE;
+	}
+	if (!register_qiyu_plugin_natives(env)) {
+		return JNI_FALSE;
+	}
+	jobject activity_global = env->NewGlobalRef(activity);
+	if (activity_global == nullptr || env->ExceptionCheck()) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Could not retain the Activity for Qiyu SDK");
+		return JNI_FALSE;
+	}
+	if (!g_api.init(activity_global, vm, qiyu_GraphicsApi::GA_OpenGLES, qiyu_TrackingOriginMode::TM_Device, false)) {
+		env->DeleteGlobalRef(activity_global);
+		return JNI_FALSE;
+	}
+	g_activity = activity_global;
+	return JNI_TRUE;
+}
+
+jboolean
+native_get_device_info(JNIEnv *env, jclass, jintArray dimensions, jfloatArray frusta)
+{
+	if (dimensions == nullptr || frusta == nullptr || env->GetArrayLength(dimensions) < 2 ||
+	    env->GetArrayLength(frusta) < 10) {
+		return JNI_FALSE;
+	}
+	const qiyu_DeviceInfo info = g_api.get_device_info();
+	const jint dims[] = {info.iEyeTargetWidth, info.iEyeTargetHeight};
+	const jfloat values[] = {info.frustumLeftEye.left,  info.frustumLeftEye.right, info.frustumLeftEye.top,
+	                         info.frustumLeftEye.bottom, info.frustumLeftEye.near,  info.frustumRightEye.left,
+	                         info.frustumRightEye.right, info.frustumRightEye.top, info.frustumRightEye.bottom,
+	                         info.frustumRightEye.near};
+	env->SetIntArrayRegion(dimensions, 0, 2, dims);
+	env->SetFloatArrayRegion(frusta, 0, 10, values);
+	return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
+}
+
+jfloat
+native_predict_display_time(JNIEnv *, jclass)
+{
+	return g_api.predict_display_time();
+}
+
+jboolean
+native_predict_head_pose(JNIEnv *env, jclass, jfloat prediction_ms, jfloatArray pose, jlongArray metadata)
+{
+	if (pose == nullptr || metadata == nullptr || env->GetArrayLength(pose) < 7 ||
+	    env->GetArrayLength(metadata) < 4) {
+		return JNI_FALSE;
+	}
+	const qiyu_HeadPoseState state = g_api.predict_head_pose(prediction_ms);
+	const jfloat pose_values[] = {state.pose.position.x, state.pose.position.y, state.pose.position.z,
+	                              state.pose.rotation.x, state.pose.rotation.y, state.pose.rotation.z,
+	                              state.pose.rotation.w};
+	const jlong metadata_values[] = {state.poseStatus, static_cast<jlong>(state.poseTimeStampNs),
+	                                 static_cast<jlong>(state.poseFetchTimeNs),
+	                                 static_cast<jlong>(state.expectedDisplayTimeNs)};
+	env->SetFloatArrayRegion(pose, 0, 7, pose_values);
+	env->SetLongArrayRegion(metadata, 0, 4, metadata_values);
+	return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
+}
+
+jboolean
+native_get_controller_data(JNIEnv *env, jclass, jfloatArray values, jintArray states)
+{
+	if (values == nullptr || states == nullptr || env->GetArrayLength(values) < 34 ||
+	    env->GetArrayLength(states) < 6) {
+		return JNI_FALSE;
+	}
+
+	qiyu_ControllerData controllers[2]{};
+	if (g_api.is_controller_init()) {
+		g_api.get_controller_data(&controllers[0], &controllers[1]);
+	}
+
+	jfloat pose_values[34]{};
+	jint state_values[6]{};
+	for (int i = 0; i < 2; ++i) {
+		const qiyu_ControllerData &controller = controllers[i];
+		state_values[i * 3] = controller.isConnect;
+		state_values[i * 3 + 1] = controller.button;
+		state_values[i * 3 + 2] = controller.buttonTouch;
+		const int offset = i * 17;
+		const jfloat controller_values[] = {
+		    controller.triggerForce, controller.gripForce, controller.joyStickPos.x, controller.joyStickPos.y,
+		    controller.position.x,  controller.position.y, controller.position.z,   controller.rotation.x,
+		    controller.rotation.y,  controller.rotation.z, controller.rotation.w,   controller.velocity.x,
+		    controller.velocity.y,  controller.velocity.z, controller.angVelocity.x,
+		    controller.angVelocity.y, controller.angVelocity.z};
+		for (int j = 0; j < 17; ++j) {
+			pose_values[offset + j] = controller_values[j];
+		}
+	}
+	env->SetFloatArrayRegion(values, 0, 34, pose_values);
+	env->SetIntArrayRegion(states, 0, 6, state_values);
+	return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
+}
+
+jboolean
+native_start_vr(JNIEnv *, jclass, jlong window)
+{
+	if (window == 0) {
+		return JNI_FALSE;
+	}
+	return g_api.start_vr(reinterpret_cast<ANativeWindow *>(window), PL_Medium, PL_Medium) ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean
+native_end_vr(JNIEnv *, jclass)
+{
+	return g_api.end_vr() ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean
+native_release(JNIEnv *env, jclass)
+{
+	const bool released = g_api.release();
+	if (released && g_activity != nullptr) {
+		env->DeleteGlobalRef(g_activity);
+		g_activity = nullptr;
+	}
+	return released ? JNI_TRUE : JNI_FALSE;
+}
+
+} // namespace
+
+extern "C" JNIEXPORT jint JNICALL
+JNI_OnLoad(JavaVM *vm, void *)
+{
+	JNIEnv *env = nullptr;
+	if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK || env == nullptr) {
+		return JNI_ERR;
+	}
+	jclass bootstrap = env->FindClass("org/freedesktop/monado/openxr_runtime/QiyuRuntimeBootstrap");
+	if (bootstrap == nullptr || env->ExceptionCheck()) {
+		env->ExceptionClear();
+		return JNI_ERR;
+	}
+
+	JNINativeMethod methods[] = {
+	    {const_cast<char *>("nativeInitializeQiyuSdk"), const_cast<char *>("(Landroid/app/Activity;)Z"),
+	     reinterpret_cast<void *>(native_initialize)},
+	    {const_cast<char *>("nativeGetDeviceInfo"), const_cast<char *>("([I[F)Z"),
+	     reinterpret_cast<void *>(native_get_device_info)},
+	    {const_cast<char *>("nativePredictDisplayTime"), const_cast<char *>("()F"),
+	     reinterpret_cast<void *>(native_predict_display_time)},
+	    {const_cast<char *>("nativePredictHeadPose"), const_cast<char *>("(F[F[J)Z"),
+	     reinterpret_cast<void *>(native_predict_head_pose)},
+	    {const_cast<char *>("nativeGetControllerData"), const_cast<char *>("([F[I)Z"),
+	     reinterpret_cast<void *>(native_get_controller_data)},
+	    {const_cast<char *>("nativeStartVR"), const_cast<char *>("(J)Z"),
+	     reinterpret_cast<void *>(native_start_vr)},
+	    {const_cast<char *>("nativeEndVR"), const_cast<char *>("()Z"), reinterpret_cast<void *>(native_end_vr)},
+	    {const_cast<char *>("nativeRelease"), const_cast<char *>("()Z"), reinterpret_cast<void *>(native_release)},
+	};
+	const jint result = env->RegisterNatives(bootstrap, methods, sizeof(methods) / sizeof(methods[0]));
+	env->DeleteLocalRef(bootstrap);
+	if (result != JNI_OK || env->ExceptionCheck()) {
+		env->ExceptionClear();
+		return JNI_ERR;
+	}
+	return JNI_VERSION_1_6;
+}

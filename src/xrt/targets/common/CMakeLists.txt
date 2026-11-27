@@ -60,6 +60,11 @@ if(XRT_BUILD_DRIVER_SIMULATED)
 	target_sources(target_lists PRIVATE target_builder_simulated.c)
 endif()
 
+if(XRT_BUILD_DRIVER_QIYU)
+	target_sources(target_lists PRIVATE target_builder_qiyu.cpp)
+	target_link_libraries(target_lists PRIVATE aux_android)
+endif()
+
 if(XRT_BUILD_DRIVER_SIMULAVR)
 	target_sources(target_lists PRIVATE target_builder_simulavr.c)
 endif()
@@ -112,6 +117,10 @@ endif()
 
 if(XRT_BUILD_DRIVER_SIMULATED)
 	target_link_libraries(target_lists PRIVATE drv_simulated)
+endif()
+
+if(XRT_BUILD_DRIVER_QIYU)
+	target_link_libraries(target_lists PRIVATE drv_qiyu)
 endif()
 
 if(XRT_BUILD_DRIVER_HDK)

@@ -22,6 +22,17 @@ add_library(drv_cemu STATIC ht_ctrl_emu/ht_ctrl_emu.cpp ht_ctrl_emu/ht_ctrl_emu_
 target_link_libraries(drv_cemu PRIVATE xrt-interfaces aux_util)
 list(APPEND ENABLED_HEADSET_DRIVERS drv_cemu)
 
+if(XRT_BUILD_DRIVER_QIYU)
+	add_library(qiyu_bridge SHARED qiyu/qiyu_bridge.cpp)
+	target_include_directories(qiyu_bridge PRIVATE "${QIYU_NATIVE_SDK_DIR}/Include")
+	target_link_libraries(qiyu_bridge PRIVATE android log dl)
+
+	add_library(drv_qiyu STATIC qiyu/qiyu_device.cpp qiyu/qiyu_interface.h)
+	target_include_directories(drv_qiyu PRIVATE "${QIYU_NATIVE_SDK_DIR}/Include")
+	target_link_libraries(drv_qiyu PRIVATE xrt-interfaces aux_util aux_os aux_android EGL android)
+	list(APPEND ENABLED_HEADSET_DRIVERS qiyu)
+endif()
+
 if(XRT_BUILD_DRIVER_BLUBUR_S1)
 	add_library(
 		drv_blubur_s1 STATIC blubur_s1/blubur_s1_hmd.c blubur_s1/blubur_s1_interface.h

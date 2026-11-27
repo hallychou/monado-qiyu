@@ -27,6 +27,7 @@
 
 #ifdef XRT_OS_ANDROID
 #include "android/android_globals.h"
+#include "android/android_looper.h"
 #endif
 
 #include "oxr_objects.h"
@@ -404,6 +405,8 @@ oxr_instance_create(struct oxr_logger *log,
 	///       xrt_instance_android interface
 	android_globals_store_vm_and_activity((struct _JavaVM *)create_info_android->applicationVM,
 	                                      create_info_android->applicationActivity);
+	android_looper_poll_until_activity_resumed((struct _JavaVM *)create_info_android->applicationVM,
+	                                           create_info_android->applicationActivity);
 	i_info.platform_info.vm = (struct _JavaVM *)create_info_android->applicationVM;
 	i_info.platform_info.context = create_info_android->applicationActivity;
 #endif

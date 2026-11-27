@@ -10,11 +10,16 @@
  */
 
 #include "xrt/xrt_compiler.h"
+#include "xrt/xrt_config_drivers.h"
 
 #include "util/u_misc.h"
 
 #include "android/android_globals.h"
 #include "android/android_custom_surface.h"
+
+#ifdef XRT_BUILD_DRIVER_QIYU
+#include "qiyu/qiyu_interface.h"
+#endif
 
 #include "main/comp_window.h"
 
@@ -72,6 +77,9 @@ comp_window_android_destroy(struct comp_target *ct)
 {
 	struct comp_window_android *cwa = (struct comp_window_android *)ct;
 
+#ifdef XRT_BUILD_DRIVER_QIYU
+	qiyu_driver_stop_vr();
+#endif
 	comp_target_swapchain_cleanup(&cwa->base);
 
 	android_custom_surface_destroy(&cwa->custom_surface);
@@ -171,6 +179,14 @@ comp_window_android_init_swapchain(struct comp_target *ct, uint32_t width, uint3
 		return false;
 	}
 	android_globals_store_window((struct _ANativeWindow *)window);
+
+#ifdef XRT_BUILD_DRIVER_QIYU
+	if (!qiyu_driver_start_vr(window)) {
+		COMP_ERROR(ct->c, "Failed to start the Qiyu VR service");
+		qiyu_driver_stop_vr();
+		return false;
+	}
+#endif
 
 	ret = comp_window_android_create_surface(cwa, window, &cwa->base.surface.handle);
 	if (ret != VK_SUCCESS) {

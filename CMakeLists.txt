@@ -354,6 +354,8 @@ endif()
 
 # Drivers to build (sorted)
 option_with_deps(XRT_BUILD_DRIVER_ANDROID "Enable Android sensors driver" DEPENDS ANDROID)
+option_with_deps(XRT_BUILD_DRIVER_QIYU "Enable the Qiyu Android headset driver" DEFAULT OFF DEPENDS ANDROID)
+set(QIYU_NATIVE_SDK_DIR "" CACHE PATH "Path to the Qiyu Native SDK root")
 option_with_deps(XRT_BUILD_DRIVER_ARDUINO "Enable Arduino input device with BLE" DEPENDS XRT_HAVE_DBUS)
 option_with_deps(XRT_BUILD_DRIVER_BLUBUR_S1 "Enable 3Glasses Blubur S1 device driver" DEPENDS XRT_HAVE_INTERNAL_HID)
 option_with_deps(XRT_BUILD_DRIVER_CONTACTGLOVE "Enable Melt Interface Technologies ContactGlove (CG2) device driver" DEPENDS XRT_HAVE_LINUX) # only Linux has serial right now
@@ -390,6 +392,28 @@ option_with_deps(XRT_BUILD_DRIVER_XREAL_AIR "Enable Xreal Air HMD driver" DEPEND
 option_with_deps(XRT_BUILD_DRIVER_SIMULAVR "Enable simula driver" DEPENDS XRT_HAVE_REALSENSE)
 option_with_deps(XRT_BUILD_DRIVER_SOLARXR "Enable SolarXR driver" DEPENDS XRT_HAVE_LINUX XRT_MODULE_IPC)
 option_with_deps(XRT_BUILD_DRIVER_PIMAX_P2 "Enable Pimax P2 driver" DEPENDS XRT_BUILD_DRIVER_STEAMVR_LIGHTHOUSE XRT_HAVE_HIDAPI)
+
+if(XRT_BUILD_DRIVER_QIYU)
+	if(NOT QIYU_NATIVE_SDK_DIR)
+		message(FATAL_ERROR "XRT_BUILD_DRIVER_QIYU requires QIYU_NATIVE_SDK_DIR")
+	endif()
+	if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+		set(QIYU_NATIVE_SDK_VARIANT "debug")
+	else()
+		set(QIYU_NATIVE_SDK_VARIANT "release")
+	endif()
+	foreach(QIYU_AAR
+	        "${QIYU_NATIVE_SDK_DIR}/Lib/qiyuapi-v8a-${QIYU_NATIVE_SDK_VARIANT}.aar"
+	        "${QIYU_NATIVE_SDK_DIR}/Lib/qiyivrsdkcore-v8a-${QIYU_NATIVE_SDK_VARIANT}.aar"
+	        "${QIYU_NATIVE_SDK_DIR}/Lib/sxrApi-v8a-${QIYU_NATIVE_SDK_VARIANT}.aar")
+		if(NOT EXISTS "${QIYU_AAR}")
+			message(FATAL_ERROR "Required Qiyu SDK archive not found: ${QIYU_AAR}")
+		endif()
+	endforeach()
+	if(NOT EXISTS "${QIYU_NATIVE_SDK_DIR}/Include/QiyuApi.h")
+		message(FATAL_ERROR "Qiyu SDK header not found under ${QIYU_NATIVE_SDK_DIR}/Include")
+	endif()
+endif()
 option(XRT_BUILD_DRIVER_SIMULATED "Enable simulated driver" ON)
 
 option(XRT_BUILD_SAMPLES "Enable compiling sample code implementations that will not be linked into any final targets" ON)
@@ -492,6 +516,7 @@ list(
 	"PSSENSE"
 	"PSVR"
 	"PSVR2"
+	"QIYU"
 	"REALSENSE"
 	"REMOTE"
 	"RIFT"

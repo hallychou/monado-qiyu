@@ -43,6 +43,10 @@ extern "C" {
 #define T_BUILDER_QWERTY
 #endif
 
+#if defined(XRT_BUILD_DRIVER_QIYU) || defined(XRT_DOXYGEN)
+#define T_BUILDER_QIYU
+#endif
+
 #if defined(XRT_BUILD_DRIVER_PSVR2) || defined(XRT_DOXYGEN)
 #define T_BUILDER_PSVR2
 #endif
@@ -140,6 +144,14 @@ rift_s_builder_create(void);
  */
 struct xrt_builder *
 t_builder_qwerty_create(void);
+#endif
+
+#ifdef T_BUILDER_QIYU
+/*!
+ * Builder for the Qiyu Android headset and controllers.
+ */
+struct xrt_builder *
+t_builder_qiyu_create(void);
 #endif
 
 #ifdef T_BUILDER_REMOTE

@@ -236,8 +236,17 @@ android {
     // Base configuration closures for flavor reuse
     def inProcessBaseConfig = { flavor, appName ->
         flavor.dimension 'deployment'
-        flavor.applicationIdSuffix '.in_process'
+        flavor.applicationIdSuffix project.hasProperty("qiyuDebugInstall") ?
+            '.in_process.qiyu_debug' : '.in_process'
         flavor.externalNativeBuild.cmake.arguments += "-DXRT_FEATURE_SERVICE=OFF"
+        // Qiyu's distributed native SDK currently contains arm64-v8a libraries only.
+        if (project.hasProperty("qiyuNativeSdkDir")) {
+            def qiyuSdkDir = project.property("qiyuNativeSdkDir").toString().replace('\\', '/')
+            flavor.ndk.abiFilters "arm64-v8a"
+            flavor.externalNativeBuild.cmake.arguments += "-DXRT_BUILD_DRIVER_QIYU=ON"
+            flavor.externalNativeBuild.cmake.arguments += "-DQIYU_NATIVE_SDK_DIR=${qiyuSdkDir}"
+            flavor.externalNativeBuild.cmake.targets "qiyu_bridge"
+        }
         flavor.externalNativeBuild.cmake.targets "openxr_monado"
         flavor.buildConfigField "boolean", "inProcess", "true"
         flavor.resValue "string", "app_name", appName
@@ -277,6 +286,12 @@ android {
         }
         jniLibs {
             useLegacyPackaging true
+            pickFirsts += [
+                "**/libqiyuapi.so",
+                "**/libqiyivrsdkcore.so",
+                "**/libashreader.so",
+                "**/libsxrapi.so"
+            ]
         }
     }
     namespace 'org.freedesktop.monado.openxr_runtime'
@@ -324,6 +339,16 @@ dependencies {
     implementation "com.google.dagger:hilt-android:$hiltVersion"
     kapt "com.google.dagger:hilt-compiler:$hiltVersion"
 
+    if (project.hasProperty("qiyuNativeSdkDir")) {
+        afterEvaluate {
+            dependencies.add("inProcessDebugImplementation", [name: "qiyuapi-v8a-debug", ext: "aar"])
+            dependencies.add("inProcessDebugImplementation", [name: "qiyivrsdkcore-v8a-debug", ext: "aar"])
+            dependencies.add("inProcessDebugImplementation", [name: "sxrApi-v8a-debug", ext: "aar"])
+            dependencies.add("inProcessReleaseImplementation", [name: "qiyuapi-v8a-release", ext: "aar"])
+            dependencies.add("inProcessReleaseImplementation", [name: "qiyivrsdkcore-v8a-release", ext: "aar"])
+            dependencies.add("inProcessReleaseImplementation", [name: "sxrApi-v8a-release", ext: "aar"])
+        }
+    }
 }
 
 // Automatically add IPC dependency to all out-of-process flavors

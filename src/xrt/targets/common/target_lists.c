@@ -116,6 +116,10 @@ xrt_builder_create_func_t target_builder_list[] = {
     t_builder_qwerty_create,
 #endif // T_BUILDER_QWERTY
 
+#ifdef T_BUILDER_QIYU
+    t_builder_qiyu_create,
+#endif // T_BUILDER_QIYU
+
 #ifdef T_BUILDER_REMOTE // High up to override any real hardware.
     t_builder_remote_create,
 #endif // T_BUILDER_REMOTE

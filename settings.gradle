@@ -4,6 +4,9 @@
 pluginManagement {
 
     repositories {
+        maven { url 'https://maven.aliyun.com/repository/gradle-plugin' }
+        maven { url 'https://maven.aliyun.com/repository/google' }
+        maven { url 'https://maven.aliyun.com/repository/central' }
         gradlePluginPortal()
         google()
         mavenCentral()
@@ -15,6 +18,13 @@ dependencyResolutionManagement {
     // This triggers an error if any individual project tries to add a repo not listed here.
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
+        def qiyuNativeSdkDir = gradle.startParameter.projectProperties.get("qiyuNativeSdkDir")
+        if (qiyuNativeSdkDir) {
+            flatDir { dirs new File(qiyuNativeSdkDir, "Lib") }
+        }
+        maven { url 'https://maven.aliyun.com/repository/google' }
+        maven { url 'https://maven.aliyun.com/repository/central' }
+        maven { url 'https://maven.aliyun.com/repository/public' }
         google()
         mavenCentral()
         maven { url 'https://jitpack.io' }

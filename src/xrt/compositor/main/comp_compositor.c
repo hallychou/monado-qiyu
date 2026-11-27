@@ -46,7 +46,12 @@
 #include "xrt/xrt_compiler.h"
 #include "xrt/xrt_compositor.h"
 #include "xrt/xrt_config_have.h"
+#include "xrt/xrt_config_drivers.h"
 #include "xrt/xrt_results.h"
+
+#ifdef XRT_BUILD_DRIVER_QIYU
+#include "qiyu/qiyu_interface.h"
+#endif
 
 #include "math/m_api.h"
 
@@ -229,6 +234,13 @@ compositor_predict_frame(struct xrt_compositor *xc,
 	    &desired_present_time_ns,    //
 	    &present_slop_ns,            //
 	    &predicted_display_time_ns); //
+
+#ifdef XRT_BUILD_DRIVER_QIYU
+	if (!qiyu_driver_capture_frame(frame_id, &predicted_display_time_ns)) {
+		COMP_ERROR(c, "Qiyu failed to capture the predicted frame pose");
+		return XRT_ERROR_POSE_NOT_ACTIVE;
+	}
+#endif
 
 	c->frame.waited.id = frame_id;
 	c->frame.waited.desired_present_time_ns = desired_present_time_ns;
