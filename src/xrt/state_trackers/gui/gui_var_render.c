@@ -156,7 +156,9 @@ gui_var_render_elem(struct gui_var_render_state *s, struct u_var_info *info)
 	case U_VAR_KIND_F32_ARR: gui_draw_var_f32_arr(name, (struct u_var_f32_arr *)ptr); break;
 	case U_VAR_KIND_TIMING: gui_draw_var_timing(name, (struct u_var_timing *)ptr); break;
 	case U_VAR_KIND_VEC3_F32: igInputFloat3(name, (float *)ptr, "%+f", i_flags); break;
+	case U_VAR_KIND_VEC3_F32_RESET: gui_draw_var_vec3_f32_reset(name, (struct u_var_vec3_f32_reset *)ptr); break;
 	case U_VAR_KIND_POSE: gui_draw_pose(name, (struct xrt_pose *)ptr); break;
+	case U_VAR_KIND_POSE_RESET: gui_draw_var_pose_reset(name, (struct u_var_pose_reset *)ptr); break;
 	case U_VAR_KIND_LOG_LEVEL: gui_draw_var_log_level(name, (enum u_logging_level *)ptr); break;
 	case U_VAR_KIND_RO_TEXT: igText("%s: '%s'", name, (char *)ptr); break;
 	case U_VAR_KIND_RO_RAW_TEXT: igText("%s", (char *)ptr); break;

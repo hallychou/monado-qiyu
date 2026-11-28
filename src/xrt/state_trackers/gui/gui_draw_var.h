@@ -30,6 +30,8 @@ struct u_var_curves;
 struct u_var_draggable_f32;
 struct u_var_draggable_u8;
 struct u_var_draggable_u16;
+struct u_var_vec3_f32_reset;
+struct u_var_pose_reset;
 
 
 /*!
@@ -72,6 +74,20 @@ gui_draw_var_draggable_u16(const char *name, struct u_var_draggable_u16 *d);
 
 void
 gui_draw_var_log_level(const char *name, enum u_logging_level *level);
+
+/*!
+ * Typed vec3 input matching @ref U_VAR_KIND_VEC3_F32 with a reset arrow button
+ * before it. Asserts that @p r has been initialised.
+ */
+void
+gui_draw_var_vec3_f32_reset(const char *name, struct u_var_vec3_f32_reset *r);
+
+/*!
+ * Editable pose with reset buttons before its position and orientation.
+ * Asserts that @p r has been initialised.
+ */
+void
+gui_draw_var_pose_reset(const char *name, struct u_var_pose_reset *r);
 
 /*!
  * @}

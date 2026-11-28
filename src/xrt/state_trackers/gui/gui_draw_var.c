@@ -10,10 +10,13 @@
 
 #include "util/u_var.h"
 
+#include "gui_draw.h"
 #include "gui_draw_var.h"
 #include "gui_imgui.h"
 
+#include <assert.h>
 #include <float.h>
+#include <stdio.h>
 #include <string.h>
 
 
@@ -228,4 +231,28 @@ void
 gui_draw_var_log_level(const char *name, enum u_logging_level *level)
 {
 	igCombo_Str(name, (int *)level, "Trace\0Debug\0Info\0Warn\0Error\0\0", 5);
+}
+
+void
+gui_draw_var_vec3_f32_reset(const char *name, struct u_var_vec3_f32_reset *r)
+{
+	assert(r->vec != NULL && "u_var_vec3_f32_reset not initialised");
+
+	char tmp[512];
+	snprintf(tmp, sizeof(tmp), "%s.reset", name);
+
+	if (igArrowButton(tmp, ImGuiDir_Left)) {
+		*r->vec = r->reset;
+	}
+
+	igSameLine(0, 3);
+	igInputFloat3(name, (float *)r->vec, "%+f", ImGuiInputTextFlags_None);
+}
+
+void
+gui_draw_var_pose_reset(const char *name, struct u_var_pose_reset *r)
+{
+	assert(r->pose != NULL && "u_var_pose_reset not initialised");
+
+	gui_draw_pose_reset(name, r->pose, &r->reset);
 }
