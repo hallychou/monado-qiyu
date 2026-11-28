@@ -1,4 +1,5 @@
 // Copyright 2020-2023, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -39,6 +40,7 @@ struct simulated_device
 	struct xrt_device base;
 
 	struct xrt_pose center;
+	struct u_var_pose_reset center_reset;
 
 	bool active;
 };
@@ -297,7 +299,8 @@ simulated_create_controller(enum xrt_device_name name,
 	sd->active = true;
 
 	u_var_add_root(sd, sd->base.str, true);
-	u_var_add_pose(sd, &sd->center, "center");
+	u_var_pose_reset_init(&sd->center_reset, &sd->center);
+	u_var_add_pose_reset(sd, &sd->center_reset, "center");
 	u_var_add_bool(sd, &sd->active, "active");
 
 	return &sd->base;
