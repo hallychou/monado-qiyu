@@ -31,6 +31,14 @@
 //! Shared flags for color gui elements.
 #define COLOR_FLAGS (ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel | ImGuiColorEditFlags_PickerHueWheel)
 
+//! Padding and label margins for @ref gui_draw_background_tile.
+#define GUI_TILE_PAD 4.0f
+#define GUI_TILE_LABEL_MARGIN_X 4.0f
+#define GUI_TILE_LABEL_MARGIN_Y 3.0f
+#define GUI_TILE_LABEL_MARGIN_BOTTOM 3.0f
+#define GUI_TILE_BG_COLOUR 0xff202020
+#define GUI_TILE_TEXT_COLOUR 0xffffffff
+
 /*!
  * State for plotting @ref m_ff_vec3_f32, assumes it's relative to now.
  */
@@ -80,6 +88,17 @@ conv_rgb_u8_to_f32(struct xrt_colour_rgb_u8 *from, struct xrt_colour_rgb_f32 *to
 PLOT_HELPER(x)
 PLOT_HELPER(y)
 PLOT_HELPER(z)
+
+//! Height of the tile above its content.
+static float
+tile_top(bool has_title)
+{
+	if (!has_title) {
+		return GUI_TILE_PAD;
+	}
+
+	return igGetFontSize() + GUI_TILE_PAD + GUI_TILE_LABEL_MARGIN_Y + GUI_TILE_LABEL_MARGIN_BOTTOM;
+}
 
 
 /*
@@ -292,4 +311,52 @@ gui_draw_image_controls(float *scale, bool *rotate_180)
 	igSameLine(0, 30);
 
 	igCheckbox("Rotate 180 degrees", rotate_180);
+}
+
+void
+gui_draw_background_tile_margins(bool has_title, float *out_extra_w, float *out_extra_h)
+{
+	if (out_extra_w != NULL) {
+		*out_extra_w = GUI_TILE_PAD * 2.0f;
+	}
+	if (out_extra_h != NULL) {
+		*out_extra_h = tile_top(has_title) + GUI_TILE_PAD;
+	}
+}
+
+struct gui_draw_rect
+gui_draw_background_tile(const char *title, float min_x, float min_y, float max_x, float max_y)
+{
+	const float pad = GUI_TILE_PAD;
+	const float half_pad = pad / 2.0f;
+
+	struct gui_draw_rect content = {
+	    .min_x = min_x + pad,
+	    .min_y = min_y + tile_top(title != NULL),
+	    .max_x = max_x - pad,
+	    .max_y = max_y - pad,
+	};
+
+	// Too small to hold any content, draw nothing.
+	if (content.max_x <= content.min_x || content.max_y <= content.min_y) {
+		return (struct gui_draw_rect){content.min_x, content.min_y, content.min_x, content.min_y};
+	}
+
+	ImDrawList *dl = igGetBackgroundDrawList(igGetMainViewport());
+
+	ImDrawList_AddRectFilled(dl, (ImVec2){min_x + half_pad, min_y + half_pad},
+	                         (ImVec2){max_x - half_pad, max_y - half_pad}, GUI_TILE_BG_COLOUR, 0.0f, 0);
+
+	if (title != NULL) {
+		// Long titles must not spill into the neighbouring tiles.
+		ImVec4 clip = {min_x + pad, min_y + pad, max_x - pad, content.min_y};
+
+		// The default font is a pixel font, any size other than the native one makes it blurry.
+		ImDrawList_AddText_FontPtr(
+		    dl, igGetFont(), igGetFontSize(),
+		    (ImVec2){min_x + pad + GUI_TILE_LABEL_MARGIN_X, min_y + pad + GUI_TILE_LABEL_MARGIN_Y},
+		    GUI_TILE_TEXT_COLOUR, title, NULL, 0.0f, &clip);
+	}
+
+	return content;
 }

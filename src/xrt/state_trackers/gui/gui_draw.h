@@ -21,6 +21,20 @@ struct m_ff_vec3_f32;
 
 
 /*!
+ * Axis-aligned 2D rectangle in window pixels.
+ *
+ * @ingroup gui
+ */
+struct gui_draw_rect
+{
+	float min_x;
+	float min_y;
+	float max_x;
+	float max_y;
+};
+
+
+/*!
  * Draggable vec3, editable.
  *
  * @ingroup gui
@@ -114,6 +128,37 @@ gui_draw_ff_vec3_f32(const char *name, struct m_ff_vec3_f32 *ff, bool *graphed);
  */
 void
 gui_draw_image_controls(float *scale, bool *rotate_180);
+
+/*!
+ * Computes the extra width and height added around the inner content rectangle
+ * by @ref gui_draw_background_tile (left/right padding, title bar and bottom
+ * padding). Depends on the current ImGui font size.
+ *
+ * @param      has_title   If the tile is drawn with a title.
+ * @param[out] out_extra_w Optional total horizontal overhead (may be NULL).
+ * @param[out] out_extra_h Optional total vertical overhead (may be NULL).
+ * @ingroup gui
+ */
+void
+gui_draw_background_tile_margins(bool has_title, float *out_extra_w, float *out_extra_h);
+
+/*!
+ * Draws a padded dark tile with a title on the background draw list and returns
+ * the inner content rectangle, suitable for @ref gui_ogl_draw_background_rect
+ * or @ref gui_var_views_sink_to_background_rect.
+ *
+ * @param title Optional title drawn at the top of the tile (may be NULL, in
+ *              which case no title bar height is reserved).
+ * @param min_x Left edge of the outer tile in window pixels.
+ * @param min_y Top edge of the outer tile in window pixels.
+ * @param max_x Right edge of the outer tile in window pixels.
+ * @param max_y Bottom edge of the outer tile in window pixels.
+ * @return Inner content rectangle inside the tile's padding and title bar, empty
+ *         and nothing drawn if the tile is too small to hold any content.
+ * @ingroup gui
+ */
+struct gui_draw_rect
+gui_draw_background_tile(const char *title, float min_x, float min_y, float max_x, float max_y);
 
 
 #ifdef __cplusplus
