@@ -1,5 +1,6 @@
 // Copyright 2016-2019, Philipp Zabel
 // Copyright 2019-2023, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -958,16 +959,16 @@ vive_device_setup_ui(struct vive_device *d)
 		u_var_add_button(d, &d->gui.switch_tracker_btn, "Switch to 3DoF Tracking");
 	}
 	u_var_add_pose(d, &d->pose, "Tracked Pose");
-	u_var_add_pose(d, &d->offset, "Pose Offset");
+	u_var_add_pose_reset(d, &d->gui.offset, "Pose Offset");
 	u_var_add_draggable_f32(d, &d->tracked_offset_ms, "Timecode offset(ms)");
 
 	u_var_add_gui_header(d, NULL, "3DoF Tracking");
 	m_imu_3dof_add_vars(&d->fusion.i3dof, d, "");
 	u_var_add_gui_header(d, NULL, "Calibration");
-	u_var_add_vec3_f32(d, &d->config.imu.acc_scale, "acc_scale");
-	u_var_add_vec3_f32(d, &d->config.imu.acc_bias, "acc_bias");
-	u_var_add_vec3_f32(d, &d->config.imu.gyro_scale, "gyro_scale");
-	u_var_add_vec3_f32(d, &d->config.imu.gyro_bias, "gyro_bias");
+	u_var_add_vec3_f32_reset(d, &d->gui.acc_scale, "acc_scale");
+	u_var_add_vec3_f32_reset(d, &d->gui.acc_bias, "acc_bias");
+	u_var_add_vec3_f32_reset(d, &d->gui.gyro_scale, "gyro_scale");
+	u_var_add_vec3_f32_reset(d, &d->gui.gyro_bias, "gyro_bias");
 
 	u_var_add_gui_header(d, NULL, "SLAM Tracking");
 	u_var_add_ro_text(d, d->gui.slam_status, "Tracker status");
@@ -1168,6 +1169,11 @@ vive_device_create(struct h_hid_device *mainboard_dev,
 		free(config);
 	}
 
+	u_var_vec3_f32_reset_init(&d->gui.acc_scale, &d->config.imu.acc_scale);
+	u_var_vec3_f32_reset_init(&d->gui.acc_bias, &d->config.imu.acc_bias);
+	u_var_vec3_f32_reset_init(&d->gui.gyro_scale, &d->config.imu.gyro_scale);
+	u_var_vec3_f32_reset_init(&d->gui.gyro_bias, &d->config.imu.gyro_bias);
+
 	// FoV values from config.
 	d->base.hmd->distortion.fov[0] = d->config.distortion.fov[0];
 	d->base.hmd->distortion.fov[1] = d->config.distortion.fov[1];
@@ -1208,6 +1214,7 @@ vive_device_create(struct h_hid_device *mainboard_dev,
 	d->source = vs;
 	d->pose = (struct xrt_pose)XRT_POSE_IDENTITY;
 	d->offset = (struct xrt_pose)XRT_POSE_IDENTITY;
+	u_var_pose_reset_init(&d->gui.offset, &d->offset);
 
 	int ret;
 

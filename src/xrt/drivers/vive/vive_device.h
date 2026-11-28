@@ -1,4 +1,5 @@
 // Copyright 2019-2023, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -65,6 +66,11 @@ struct vive_device
 	struct
 	{
 		struct u_var_button switch_tracker_btn;
+		struct u_var_pose_reset offset;
+		struct u_var_vec3_f32_reset acc_scale;
+		struct u_var_vec3_f32_reset acc_bias;
+		struct u_var_vec3_f32_reset gyro_scale;
+		struct u_var_vec3_f32_reset gyro_bias;
 		char hand_status[128];
 		char slam_status[128];
 	} gui;

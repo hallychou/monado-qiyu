@@ -1,4 +1,5 @@
 // Copyright 2020, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -18,6 +19,7 @@
 #include "math/m_imu_3dof.h"
 #include "util/u_logging.h"
 #include "util/u_hand_tracking.h"
+#include "util/u_var.h"
 #include "vive/vive_config.h"
 
 
@@ -60,6 +62,11 @@ struct vive_controller_device
 	struct
 	{
 		struct u_var_button reset_pose_btn;
+		struct u_var_pose_reset offset;
+		struct u_var_vec3_f32_reset acc_scale;
+		struct u_var_vec3_f32_reset acc_bias;
+		struct u_var_vec3_f32_reset gyro_scale;
+		struct u_var_vec3_f32_reset gyro_bias;
 	} gui;
 
 	// struct m_imu_3dof fusion;

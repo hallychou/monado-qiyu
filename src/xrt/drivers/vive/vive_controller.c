@@ -1017,7 +1017,7 @@ vive_controller_setup_ui(struct vive_controller_device *d)
 
 	u_var_add_gui_header(d, NULL, "Tracking");
 	u_var_add_pose(d, &d->pose, "Tracked Pose");
-	u_var_add_pose(d, &d->offset, "Pose Offset");
+	u_var_add_pose_reset(d, &d->gui.offset, "Pose Offset");
 
 	d->gui.reset_pose_btn.cb = vive_controller_reset_pose_cb;
 	d->gui.reset_pose_btn.ptr = d;
@@ -1026,10 +1026,10 @@ vive_controller_setup_ui(struct vive_controller_device *d)
 	u_var_add_gui_header(d, NULL, "3DoF Tracking");
 	m_imu_3dof_add_vars(&d->fusion.i3dof, d, "");
 	u_var_add_gui_header(d, NULL, "Calibration");
-	u_var_add_vec3_f32(d, &d->config.imu.acc_scale, "acc_scale");
-	u_var_add_vec3_f32(d, &d->config.imu.acc_bias, "acc_bias");
-	u_var_add_vec3_f32(d, &d->config.imu.gyro_scale, "gyro_scale");
-	u_var_add_vec3_f32(d, &d->config.imu.gyro_bias, "gyro_bias");
+	u_var_add_vec3_f32_reset(d, &d->gui.acc_scale, "acc_scale");
+	u_var_add_vec3_f32_reset(d, &d->gui.acc_bias, "acc_bias");
+	u_var_add_vec3_f32_reset(d, &d->gui.gyro_scale, "gyro_scale");
+	u_var_add_vec3_f32_reset(d, &d->gui.gyro_bias, "gyro_bias");
 }
 
 /*
@@ -1062,6 +1062,7 @@ vive_controller_create(struct h_hid_device *controller_hid, enum watchman_gen wa
 	d->index = controller_num;
 	d->pose = (struct xrt_pose)XRT_POSE_IDENTITY;
 	d->offset = (struct xrt_pose)XRT_POSE_IDENTITY;
+	u_var_pose_reset_init(&d->gui.offset, &d->offset);
 
 	d->watchman_gen = watchman_gen;
 
@@ -1121,6 +1122,11 @@ vive_controller_create(struct h_hid_device *controller_hid, enum watchman_gen wa
 		vive_controller_device_destroy(&d->base);
 		return NULL;
 	}
+
+	u_var_vec3_f32_reset_init(&d->gui.acc_scale, &d->config.imu.acc_scale);
+	u_var_vec3_f32_reset_init(&d->gui.acc_bias, &d->config.imu.acc_bias);
+	u_var_vec3_f32_reset_init(&d->gui.gyro_scale, &d->config.imu.gyro_scale);
+	u_var_vec3_f32_reset_init(&d->gui.gyro_bias, &d->config.imu.gyro_bias);
 
 	snprintf(d->base.serial, XRT_DEVICE_NAME_LEN, "%s", d->config.firmware.device_serial_number);
 
