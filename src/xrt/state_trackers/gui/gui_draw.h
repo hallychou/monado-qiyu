@@ -29,6 +29,14 @@ void
 gui_draw_vec3_f32(const char *name, struct xrt_vec3 *v);
 
 /*!
+ * Draggable vec3, editable, with a reset button before it.
+ *
+ * @ingroup gui
+ */
+void
+gui_draw_vec3_f32_reset(const char *name, struct xrt_vec3 *v, const struct xrt_vec3 *reset);
+
+/*!
  * Draggable quaternion, editable, kept a valid unit rotation.
  *
  * @ingroup gui
@@ -37,12 +45,29 @@ void
 gui_draw_quat(const char *name, struct xrt_quat *q);
 
 /*!
+ * Draggable quaternion, editable, kept a valid unit rotation, with a reset
+ * button before it.
+ *
+ * @ingroup gui
+ */
+void
+gui_draw_quat_reset(const char *name, struct xrt_quat *q, const struct xrt_quat *reset);
+
+/*!
  * Draggable position and orientation, editable.
  *
  * @ingroup gui
  */
 void
 gui_draw_pose(const char *name, struct xrt_pose *pose);
+
+/*!
+ * Draggable position and orientation, editable, with reset buttons before them.
+ *
+ * @ingroup gui
+ */
+void
+gui_draw_pose_reset(const char *name, struct xrt_pose *pose, const struct xrt_pose *reset);
 
 /*!
  * Colour picker with the name as a label after it.

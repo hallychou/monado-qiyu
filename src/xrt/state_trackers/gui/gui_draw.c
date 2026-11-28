@@ -96,6 +96,20 @@ gui_draw_vec3_f32(const char *name, struct xrt_vec3 *v)
 }
 
 void
+gui_draw_vec3_f32_reset(const char *name, struct xrt_vec3 *v, const struct xrt_vec3 *reset)
+{
+	char tmp[512];
+	snprintf(tmp, sizeof(tmp), "%s.reset", name);
+
+	if (igArrowButton(tmp, ImGuiDir_Left)) {
+		*v = *reset;
+	}
+
+	igSameLine(0, 3);
+	gui_draw_vec3_f32(name, v);
+}
+
+void
 gui_draw_quat(const char *name, struct xrt_quat *q)
 {
 	float min = -1.0f;
@@ -113,6 +127,20 @@ gui_draw_quat(const char *name, struct xrt_quat *q)
 }
 
 void
+gui_draw_quat_reset(const char *name, struct xrt_quat *q, const struct xrt_quat *reset)
+{
+	char tmp[512];
+	snprintf(tmp, sizeof(tmp), "%s.reset", name);
+
+	if (igArrowButton(tmp, ImGuiDir_Left)) {
+		*q = *reset;
+	}
+
+	igSameLine(0, 3);
+	gui_draw_quat(name, q);
+}
+
+void
 gui_draw_pose(const char *name, struct xrt_pose *pose)
 {
 	char text[512];
@@ -120,6 +148,16 @@ gui_draw_pose(const char *name, struct xrt_pose *pose)
 	gui_draw_vec3_f32(text, &pose->position);
 	snprintf(text, sizeof(text), "%s.orientation", name);
 	gui_draw_quat(text, &pose->orientation);
+}
+
+void
+gui_draw_pose_reset(const char *name, struct xrt_pose *pose, const struct xrt_pose *reset)
+{
+	char text[512];
+	snprintf(text, sizeof(text), "%s.position", name);
+	gui_draw_vec3_f32_reset(text, &pose->position, &reset->position);
+	snprintf(text, sizeof(text), "%s.orientation", name);
+	gui_draw_quat_reset(text, &pose->orientation, &reset->orientation);
 }
 
 void
