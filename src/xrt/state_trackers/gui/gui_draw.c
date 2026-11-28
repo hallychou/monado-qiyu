@@ -10,6 +10,8 @@
 
 #include "os/os_time.h"
 
+#include "util/u_misc.h"
+
 #include "math/m_api.h"
 #include "math/m_filter_fifo.h"
 
@@ -249,4 +251,45 @@ gui_draw_ff_vec3_f32(const char *name, struct m_ff_vec3_f32 *ff, bool *graphed)
 	ImPlot_PlotLineG("y", plot_vec3_f32_y, &state, num, 0);
 
 	ImPlot_EndPlot();
+}
+
+void
+gui_draw_image_controls(float *scale, bool *rotate_180)
+{
+	igSliderFloat("", scale, 20.0f, 300.0f, "Scale %f%%", ImGuiSliderFlags_None);
+
+	const ImVec2 button_dims = {0, 0};
+
+	igSameLine(0.0f, 4.0f);
+	bool minus = igButton("-", button_dims);
+
+	igSameLine(0.0f, 4.0f);
+	bool plus = igButton("+", button_dims);
+
+	static const float scales[] = {
+	    25.0f, 50.0f, 100.0f, 200.0f, 300.0f,
+	};
+
+	if (plus) {
+		for (uint32_t i = 0; i < ARRAY_SIZE(scales); i++) {
+			if (*scale >= scales[i]) {
+				continue;
+			}
+			*scale = scales[i];
+			break;
+		}
+	} else if (minus) {
+		// Initial length always greater than 0 so safe.
+		for (uint32_t i = ARRAY_SIZE(scales); i-- > 0;) {
+			if (*scale <= scales[i]) {
+				continue;
+			}
+			*scale = scales[i];
+			break;
+		}
+	}
+
+	igSameLine(0, 30);
+
+	igCheckbox("Rotate 180 degrees", rotate_180);
 }

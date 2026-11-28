@@ -103,6 +103,18 @@ gui_draw_ro_i64_ns(const char *name, int64_t *ns);
 void
 gui_draw_ff_vec3_f32(const char *name, struct m_ff_vec3_f32 *ff, bool *graphed);
 
+/*!
+ * Scale percentage slider, -/+ preset buttons and rotate 180 checkbox for an
+ * image preview. The widget IDs are fixed, push an ID when drawing more than one
+ * in the same window.
+ *
+ * @param scale      Percentage scale, the slider goes from 20 to 300.
+ * @param rotate_180 Toggled by the rotate 180 degrees checkbox.
+ * @ingroup gui
+ */
+void
+gui_draw_image_controls(float *scale, bool *rotate_180);
+
 
 #ifdef __cplusplus
 }
