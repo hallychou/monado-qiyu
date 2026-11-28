@@ -102,5 +102,13 @@ if(XRT_BUILD_DRIVER_REMOTE)
 endif()
 
 if(XRT_HAVE_SDL2)
+	add_library(st_gui_sdl2 STATIC gui_sdl2.c gui_sdl2.h)
+	target_link_libraries(
+		st_gui_sdl2
+		PUBLIC st_gui_base xrt-external-imgui-sdl2
+		PRIVATE aux_util aux_ogl
+		)
+	target_include_directories(st_gui_sdl2 INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+
 	target_link_libraries(st_gui PUBLIC xrt-external-imgui-sdl2)
 endif()
