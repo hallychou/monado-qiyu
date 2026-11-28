@@ -1,5 +1,6 @@
 // Copyright 2016 Philipp Zabel
 // Copyright 2020-2023, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -166,6 +167,9 @@ static void
 vive_controller_device_destroy(struct xrt_device *xdev)
 {
 	struct vive_controller_device *d = vive_controller_device(xdev);
+
+	// Remove the variable tracking.
+	u_var_remove_root(d);
 
 	os_thread_helper_destroy(&d->controller_thread);
 
