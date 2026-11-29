@@ -1,4 +1,5 @@
 // Copyright 2019-2021, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -9,6 +10,7 @@
 
 #pragma once
 
+#include "xrt/xrt_compiler.h"
 #include "xrt/xrt_frame.h"
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_config_have.h"
@@ -97,7 +99,7 @@ struct gui_record_window
 /*!
  * Initialise a embeddable record window.
  */
-bool
+XRT_CHECK_RESULT bool
 gui_window_record_init(struct gui_record_window *rw);
 
 /*!
