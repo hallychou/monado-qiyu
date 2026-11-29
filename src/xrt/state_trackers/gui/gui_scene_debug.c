@@ -266,8 +266,8 @@ scene_destroy(struct gui_scene *scene, struct gui_program *p)
 {
 	struct debug_scene *ds = (struct debug_scene *)scene;
 
-	// Remove the sink interceptors.
-	gui_var_views_detach_sinks(&ds->views);
+	// The sinks can outlive the GUI, the record windows hold frames from them and have their own threads.
+	gui_var_views_release(&ds->views);
 
 	if (ds->xfctx != NULL) {
 		xrt_frame_context_destroy_nodes(ds->xfctx);
