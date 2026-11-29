@@ -264,7 +264,7 @@ android {
     flavorDimensions = ['deployment']
     productFlavors {
         inProcess {
-            inProcessBaseConfig(it, "Monado In Process (Debugging)")
+            inProcessBaseConfig(it, "Qiyu OpenXR Runtime")
         }
         outOfProcess {
             outOfProcessBaseConfig(it, "Monado XR")

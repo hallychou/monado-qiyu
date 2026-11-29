@@ -183,6 +183,9 @@ compositor_session_cleanup(struct comp_compositor *c)
 	if (c->deferred_surface) {
 		// Make sure we don't have anything to destroy.
 		comp_swapchain_shared_garbage_collect(&c->base.cscs);
+#ifdef XRT_BUILD_DRIVER_QIYU
+		qiyu_driver_destroy_output();
+#endif
 		comp_renderer_destroy(&c->r);
 #ifdef XRT_FEATURE_WINDOW_PEEK
 		comp_window_peek_destroy(&c->peek);
@@ -1082,6 +1085,13 @@ compositor_init_renderer(struct comp_compositor *c)
 	COMP_TRACE_MARKER();
 
 	c->r = comp_renderer_create(c, c->view_extents);
+
+#ifdef XRT_BUILD_DRIVER_QIYU
+	if (!qiyu_driver_init_output(&c->base.vk, c->view_extents.width, c->view_extents.height)) {
+		COMP_ERROR(c, "Failed to initialize the Qiyu AHardwareBuffer output ring");
+		return false;
+	}
+#endif
 
 #ifdef XRT_FEATURE_WINDOW_PEEK
 	c->peek = comp_window_peek_create(c);

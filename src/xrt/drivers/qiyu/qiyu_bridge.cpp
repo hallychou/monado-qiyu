@@ -24,6 +24,8 @@ struct QiyuApi
 	decltype(&qiyu_GetDeviceInfo) get_device_info = nullptr;
 	decltype(&qiyu_PredictDisplayTime) predict_display_time = nullptr;
 	decltype(&qiyu_PredictHeadPose) predict_head_pose = nullptr;
+	decltype(&qiyu_SubmitFrame) submit_frame = nullptr;
+	decltype(&qiyu_Update) update = nullptr;
 	decltype(&qiyu_IsControllerInit) is_controller_init = nullptr;
 	decltype(&qiyu_GetControllerData) get_controller_data = nullptr;
 };
@@ -63,6 +65,8 @@ load_qiyu_api()
 	       load_symbol(g_api.api_library, "qiyu_GetDeviceInfo", &g_api.get_device_info) &&
 	       load_symbol(g_api.api_library, "qiyu_PredictDisplayTime", &g_api.predict_display_time) &&
 	       load_symbol(g_api.api_library, "qiyu_PredictHeadPose", &g_api.predict_head_pose) &&
+	       load_symbol(g_api.api_library, "qiyu_SubmitFrame", &g_api.submit_frame) &&
+	       load_symbol(g_api.api_library, "qiyu_Update", &g_api.update) &&
 	       load_symbol(g_api.api_library, "qiyu_IsControllerInit", &g_api.is_controller_init) &&
 	       load_symbol(g_api.api_library, "qiyu_GetControllerData", &g_api.get_controller_data);
 }
@@ -210,7 +214,7 @@ native_get_controller_data(JNIEnv *env, jclass, jfloatArray values, jintArray st
 		    controller.triggerForce, controller.gripForce, controller.joyStickPos.x, controller.joyStickPos.y,
 		    controller.position.x,  controller.position.y, controller.position.z,   controller.rotation.x,
 		    controller.rotation.y,  controller.rotation.z, controller.rotation.w,   controller.velocity.x,
-		    controller.velocity.y,  controller.velocity.z, controller.angVelocity.x,
+		    controller.velocity.y, controller.velocity.z, controller.angVelocity.x,
 		    controller.angVelocity.y, controller.angVelocity.z};
 		for (int j = 0; j < 17; ++j) {
 			pose_values[offset + j] = controller_values[j];
@@ -228,6 +232,65 @@ native_start_vr(JNIEnv *, jclass, jlong window)
 		return JNI_FALSE;
 	}
 	return g_api.start_vr(reinterpret_cast<ANativeWindow *>(window), PL_Medium, PL_Medium) ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean
+native_submit_frame(JNIEnv *env,
+                    jclass,
+                    jint left_texture,
+                    jint right_texture,
+                    jfloatArray pose,
+                    jlongArray metadata,
+                    jfloat delta_time)
+{
+	if (pose == nullptr || metadata == nullptr || env->GetArrayLength(pose) < 7 ||
+	    env->GetArrayLength(metadata) < 4 || left_texture <= 0 || right_texture <= 0) {
+		return JNI_FALSE;
+	}
+
+	jfloat pose_values[7]{};
+	jlong metadata_values[4]{};
+	env->GetFloatArrayRegion(pose, 0, 7, pose_values);
+	env->GetLongArrayRegion(metadata, 0, 4, metadata_values);
+	if (env->ExceptionCheck()) {
+		return JNI_FALSE;
+	}
+
+	qiyu_FrameParam frame{};
+	frame.minVsyncs = 1;
+	frame.headPoseState.pose.position = {pose_values[0], pose_values[1], pose_values[2]};
+	frame.headPoseState.pose.rotation = {pose_values[3], pose_values[4], pose_values[5], pose_values[6]};
+	frame.headPoseState.poseStatus = static_cast<int32_t>(metadata_values[0]);
+	frame.headPoseState.poseTimeStampNs = static_cast<uint64_t>(metadata_values[1]);
+	frame.headPoseState.poseFetchTimeNs = static_cast<uint64_t>(metadata_values[2]);
+	frame.headPoseState.expectedDisplayTimeNs = static_cast<uint64_t>(metadata_values[3]);
+
+	const float left_positions[] = {-1.0f, -1.0f, 0.0f, 1.0f};
+	const float right_positions[] = {1.0f, -1.0f, 0.0f, 1.0f};
+	const float upper_left_positions[] = {-1.0f, 1.0f, 0.0f, 1.0f};
+	const float upper_right_positions[] = {1.0f, 1.0f, 0.0f, 1.0f};
+	const float lower_uvs[] = {0.0f, 1.0f, 1.0f, 1.0f};
+	const float upper_uvs[] = {0.0f, 0.0f, 1.0f, 0.0f};
+	const float identity[] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+	                          0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+	const jint textures[] = {left_texture, right_texture};
+	const qiyu_RenderLayer_EyeMask eyes[] = {RL_EyeMask_Left, RL_EyeMask_Right};
+	for (int i = 0; i < 2; ++i) {
+		qiyu_RenderLayer &layer = frame.renderLayers[i];
+		layer.imageHandle = textures[i];
+		layer.imageType = TT_Texture;
+		layer.eyeMask = eyes[i];
+		memcpy(layer.imageCoords.LowerLeftPos, left_positions, sizeof(left_positions));
+		memcpy(layer.imageCoords.LowerRightPos, right_positions, sizeof(right_positions));
+		memcpy(layer.imageCoords.UpperLeftPos, upper_left_positions, sizeof(upper_left_positions));
+		memcpy(layer.imageCoords.UpperRightPos, upper_right_positions, sizeof(upper_right_positions));
+		memcpy(layer.imageCoords.LowerUVs, lower_uvs, sizeof(lower_uvs));
+		memcpy(layer.imageCoords.UpperUVs, upper_uvs, sizeof(upper_uvs));
+		memcpy(layer.imageCoords.TransformMatrix, identity, sizeof(identity));
+	}
+
+	g_api.update(delta_time);
+	return g_api.submit_frame(frame) ? JNI_TRUE : JNI_FALSE;
 }
 
 jboolean
@@ -275,6 +338,8 @@ JNI_OnLoad(JavaVM *vm, void *)
 	     reinterpret_cast<void *>(native_get_controller_data)},
 	    {const_cast<char *>("nativeStartVR"), const_cast<char *>("(J)Z"),
 	     reinterpret_cast<void *>(native_start_vr)},
+	    {const_cast<char *>("nativeSubmitFrame"), const_cast<char *>("(II[F[JF)Z"),
+	     reinterpret_cast<void *>(native_submit_frame)},
 	    {const_cast<char *>("nativeEndVR"), const_cast<char *>("()Z"), reinterpret_cast<void *>(native_end_vr)},
 	    {const_cast<char *>("nativeRelease"), const_cast<char *>("()Z"), reinterpret_cast<void *>(native_release)},
 	};

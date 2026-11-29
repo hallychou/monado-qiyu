@@ -37,6 +37,10 @@
 #include "main/comp_frame.h"
 #include "main/comp_mirror_to_debug_gui.h"
 
+#ifdef XRT_BUILD_DRIVER_QIYU
+#include "qiyu/qiyu_interface.h"
+#endif
+
 #ifdef XRT_FEATURE_WINDOW_PEEK
 #include "main/comp_window_peek.h"
 #endif
@@ -942,7 +946,8 @@ static XRT_CHECK_RESULT VkResult
 dispatch_graphics(struct comp_renderer *r,
                   struct render_gfx *render,
                   struct chl_frame_state *frame_state,
-                  enum comp_target_fov_source fov_source)
+                  enum comp_target_fov_source fov_source,
+                  int32_t *qiyu_slot)
 {
 	COMP_TRACE_MARKER();
 
@@ -993,9 +998,42 @@ dispatch_graphics(struct comp_renderer *r,
 	    viewport_datas,                   //
 	    vertex_rots);                     //
 
+#ifdef XRT_BUILD_DRIVER_QIYU
+	if (*qiyu_slot >= 0 && layer_count > 0) {
+		struct comp_scratch_single_images *left = &c->scratch.views[0].cssi;
+		struct comp_scratch_single_images *right = &c->scratch.views[1].cssi;
+		const uint32_t left_index = frame_state->scratch_state.views[0].index;
+		const uint32_t right_index = frame_state->scratch_state.views[1].index;
+		const VkExtent2D extent = {left->info.width, left->info.height};
+		if (left->info.width != right->info.width || left->info.height != right->info.height ||
+		    !qiyu_driver_record_output_copy(*qiyu_slot, render->r->cmd,
+		                                    comp_scratch_single_images_get_image(left, left_index),
+		                                    comp_scratch_single_images_get_image(right, right_index), extent,
+		                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)) {
+			COMP_ERROR(c, "Failed to record Vulkan copies to the Qiyu output ring");
+			qiyu_driver_cancel_output_slot(*qiyu_slot);
+			*qiyu_slot = -1;
+		}
+	} else if (*qiyu_slot >= 0) {
+		qiyu_driver_cancel_output_slot(*qiyu_slot);
+		*qiyu_slot = -1;
+	}
+#endif
+
 	// Everything is ready, submit to the queue.
 	ret = renderer_submit_queue(r, render->r->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 	VK_CHK_AND_RET(ret, "renderer_submit_queue");
+#ifdef XRT_BUILD_DRIVER_QIYU
+	if (*qiyu_slot >= 0 && layer_count > 0) {
+		if (!qiyu_driver_submit_output_slot(*qiyu_slot, c->frame.rendering.id)) {
+			COMP_ERROR(c, "Failed to export or queue a Qiyu output frame");
+		}
+		*qiyu_slot = -1;
+	} else if (*qiyu_slot >= 0) {
+		qiyu_driver_cancel_output_slot(*qiyu_slot);
+		*qiyu_slot = -1;
+	}
+#endif
 
 	return ret;
 }
@@ -1014,7 +1052,8 @@ static XRT_CHECK_RESULT VkResult
 dispatch_compute(struct comp_renderer *r,
                  struct render_compute *render,
                  struct chl_frame_state *frame_state,
-                 enum comp_target_fov_source fov_source)
+                 enum comp_target_fov_source fov_source,
+                 int32_t *qiyu_slot)
 {
 	COMP_TRACE_MARKER();
 
@@ -1064,9 +1103,36 @@ dispatch_compute(struct comp_renderer *r,
 	    target_final_layout,             //
 	    target_viewport_datas);          //
 
+#ifdef XRT_BUILD_DRIVER_QIYU
+	if (*qiyu_slot >= 0) {
+		struct comp_scratch_single_images *left = &c->scratch.views[0].cssi;
+		struct comp_scratch_single_images *right = &c->scratch.views[1].cssi;
+		const uint32_t left_index = frame_state->scratch_state.views[0].index;
+		const uint32_t right_index = frame_state->scratch_state.views[1].index;
+		const VkExtent2D extent = {left->info.width, left->info.height};
+		if (left->info.width != right->info.width || left->info.height != right->info.height ||
+		    !qiyu_driver_record_output_copy(*qiyu_slot, render->r->cmd,
+		                                    comp_scratch_single_images_get_image(left, left_index),
+		                                    comp_scratch_single_images_get_image(right, right_index), extent,
+		                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) {
+			COMP_ERROR(c, "Failed to record Vulkan copies to the Qiyu output ring");
+			qiyu_driver_cancel_output_slot(*qiyu_slot);
+			*qiyu_slot = -1;
+		}
+	}
+#endif
+
 	// Everything is ready, submit to the queue.
 	ret = renderer_submit_queue(r, render->r->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	VK_CHK_AND_RET(ret, "renderer_submit_queue");
+#ifdef XRT_BUILD_DRIVER_QIYU
+	if (*qiyu_slot >= 0) {
+		if (!qiyu_driver_submit_output_slot(*qiyu_slot, c->frame.rendering.id)) {
+			COMP_ERROR(c, "Failed to export or queue a Qiyu output frame");
+		}
+		*qiyu_slot = -1;
+	}
+#endif
 
 	return ret;
 }
@@ -1124,6 +1190,11 @@ comp_renderer_draw(struct comp_renderer *r)
 	enum comp_target_fov_source fov_source = COMP_TARGET_FOV_SOURCE_DISTORTION;
 
 	bool fast_path = c->base.frame_params.one_projection_layer_fast_path;
+#ifdef XRT_BUILD_DRIVER_QIYU
+	if (qiyu_driver_output_enabled()) {
+		fast_path = false;
+	}
+#endif
 	bool do_timewarp = !c->debug.atw_off;
 
 	// Consistency check.
@@ -1144,14 +1215,23 @@ comp_renderer_draw(struct comp_renderer *r)
 	struct render_compute render_c = {0};
 
 	VkResult res = VK_SUCCESS;
+	int32_t qiyu_slot = -1;
+#ifdef XRT_BUILD_DRIVER_QIYU
+	if (qiyu_driver_output_enabled()) {
+		qiyu_slot = qiyu_driver_acquire_output_slot();
+	}
+#endif
 	if (use_compute) {
 		render_compute_init(&render_c, &c->nr);
-		res = dispatch_compute(r, &render_c, &frame_state, fov_source);
+		res = dispatch_compute(r, &render_c, &frame_state, fov_source, &qiyu_slot);
 	} else {
 		render_gfx_init(&render_g, &c->nr);
-		res = dispatch_graphics(r, &render_g, &frame_state, fov_source);
+		res = dispatch_graphics(r, &render_g, &frame_state, fov_source, &qiyu_slot);
 	}
 	if (res != VK_SUCCESS) {
+#ifdef XRT_BUILD_DRIVER_QIYU
+		qiyu_driver_cancel_output_slot(qiyu_slot);
+#endif
 		return XRT_ERROR_VULKAN;
 	}
 

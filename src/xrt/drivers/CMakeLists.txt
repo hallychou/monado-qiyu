@@ -29,7 +29,9 @@ if(XRT_BUILD_DRIVER_QIYU)
 
 	add_library(drv_qiyu STATIC qiyu/qiyu_device.cpp qiyu/qiyu_interface.h)
 	target_include_directories(drv_qiyu PRIVATE "${QIYU_NATIVE_SDK_DIR}/Include")
-	target_link_libraries(drv_qiyu PRIVATE xrt-interfaces aux_util aux_os aux_android EGL android)
+	target_link_libraries(
+		drv_qiyu PRIVATE xrt-interfaces aux_util aux_os aux_android aux_vk EGL OpenGLES::OpenGLESv3 android
+	)
 	list(APPEND ENABLED_HEADSET_DRIVERS qiyu)
 endif()
 
