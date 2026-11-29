@@ -265,12 +265,6 @@ gui_var_views_native_images_to_background_rect(
 }
 
 void
-gui_var_views_detach_sinks(struct gui_var_views *v)
-{
-	detach_sinks(v);
-}
-
-void
 gui_var_views_release(struct gui_var_views *v)
 {
 	// Stop the sinks from pushing frames to the record windows first.

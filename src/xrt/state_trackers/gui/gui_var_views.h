@@ -151,15 +151,6 @@ gui_var_views_native_images_to_background_rect(
     struct gui_var_views *v, struct u_native_images_debug *unid, float min_x, float min_y, float max_x, float max_y);
 
 /*!
- * Disconnects the record windows from all sinks that are still tracked by
- * @ref util/u_var.h, the record windows themselves are kept.
- *
- * @public @memberof gui_var_views
- */
-void
-gui_var_views_detach_sinks(struct gui_var_views *v);
-
-/*!
  * Disconnects from all sinks, then closes all record windows and native images
  * widgets, sets @ref gui_var_views::released. Must be called before whatever
  * owns the variables is destroyed, and on the GUI thread.
