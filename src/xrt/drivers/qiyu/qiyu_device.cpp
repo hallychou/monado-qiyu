@@ -1153,8 +1153,9 @@ allocate_output_image(struct vk_bundle *vk, uint32_t width, uint32_t height, Out
 	}
 
 	xrt_swapchain_create_info info{};
-	info.bits = static_cast<xrt_swapchain_usage_bits>(XRT_SWAPCHAIN_USAGE_COLOR | XRT_SWAPCHAIN_USAGE_SAMPLED);
-	info.format = VK_FORMAT_R8G8B8A8_UNORM;
+	info.bits = static_cast<xrt_swapchain_usage_bits>(XRT_SWAPCHAIN_USAGE_COLOR | XRT_SWAPCHAIN_USAGE_SAMPLED |
+	                                                 XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT);
+	info.format = VK_FORMAT_R8G8B8A8_SRGB;
 	info.sample_count = 1;
 	info.width = width;
 	info.height = height;

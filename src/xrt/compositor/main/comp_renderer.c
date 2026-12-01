@@ -517,7 +517,7 @@ renderer_ensure_qiyu_output_targets(struct comp_renderer *r)
 		return true;
 	}
 	if (r->qiyu_output_render_pass.render_pass == VK_NULL_HANDLE &&
-	    !render_gfx_render_pass_init(&r->qiyu_output_render_pass, &c->nr, VK_FORMAT_R8G8B8A8_UNORM,
+	    !render_gfx_render_pass_init(&r->qiyu_output_render_pass, &c->nr, VK_FORMAT_R8G8B8A8_SRGB,
 	                                 VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 	                                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, true)) {
 		COMP_ERROR(c, "Could not create the Qiyu external-image render pass");
@@ -540,7 +540,7 @@ renderer_ensure_qiyu_output_targets(struct comp_renderer *r)
 				renderer_destroy_qiyu_output_targets(r);
 				return false;
 			}
-			VkResult ret = vk_create_view(vk, image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, range,
+			VkResult ret = vk_create_view(vk, image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_SRGB, range,
 			                              &r->qiyu_output_views[slot][eye]);
 			if (ret != VK_SUCCESS) {
 				COMP_ERROR(c, "Could not create Qiyu output image view: %s", vk_str_result(ret));
