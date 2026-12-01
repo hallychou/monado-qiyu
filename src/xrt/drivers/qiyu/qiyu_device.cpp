@@ -27,11 +27,14 @@
 #include <android/hardware_buffer.h>
 
 #include <array>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <poll.h>
 #include <mutex>
 #include <system_error>
 #include <thread>
@@ -40,8 +43,9 @@
 namespace {
 
 constexpr size_t kSnapshotCount = 16;
-constexpr size_t kOutputSlotCount = 3;
+constexpr size_t kOutputSlotCount = QIYU_OUTPUT_SLOT_COUNT;
 constexpr int32_t kInvalidOutputSlot = -1;
+constexpr auto kOutputSlotAcquireTimeout = std::chrono::milliseconds(100);
 
 struct FrameSnapshot
 {
@@ -60,6 +64,14 @@ enum class OutputSlotState
 	InFlight,
 };
 
+enum class OutputWorkerStage
+{
+	Idle,
+	WaitingForFence,
+	Submitting,
+	EndingVR,
+};
+
 struct OutputImage
 {
 	AHardwareBuffer *buffer = nullptr;
@@ -70,9 +82,10 @@ struct OutputImage
 
 struct OutputSlot
 {
-	OutputImage eyes[2];
+	OutputImage eyes[QIYU_OUTPUT_EYE_COUNT];
 	OutputSlotState state = OutputSlotState::Free;
-	bool external_owned = false;
+	uint64_t generation = 0;
+	bool ever_used = false;
 };
 
 struct OutputPacket
@@ -80,12 +93,15 @@ struct OutputPacket
 	int32_t slot = kInvalidOutputSlot;
 	int64_t frame_id = -1;
 	int fence_fd = -1;
-	bool fence_waited = false;
+	VkFence vk_fence = VK_NULL_HANDLE;
+	uint64_t fence_wait_ns = 0;
+	bool used_cpu_fence = false;
 	FrameSnapshot snapshot{};
 };
 
 struct Runtime
 {
+	std::mutex lifecycle_mutex;
 	std::mutex mutex;
 	std::condition_variable condition;
 	std::array<FrameSnapshot, kSnapshotCount> snapshots{};
@@ -93,7 +109,6 @@ struct Runtime
 	JavaVM *vm = nullptr;
 	jclass java_class = nullptr;
 	jmethodID get_device_info_method = nullptr;
-	jmethodID predict_display_time_method = nullptr;
 	jmethodID predict_head_pose_method = nullptr;
 	jmethodID get_controller_data_method = nullptr;
 	jmethodID submit_frame_method = nullptr;
@@ -101,7 +116,9 @@ struct Runtime
 	jmethodID end_vr_method = nullptr;
 	jmethodID release_method = nullptr;
 	std::thread submit_thread;
+	std::thread fence_thread;
 	std::deque<OutputPacket> output_queue;
+	std::deque<OutputPacket> ready_output_queue;
 	std::array<OutputSlot, kOutputSlotCount> output_slots{};
 	struct vk_bundle *output_vk = nullptr;
 	PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC get_native_client_buffer = nullptr;
@@ -113,17 +130,36 @@ struct Runtime
 	PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target_texture = nullptr;
 	size_t snapshot_index = 0;
 	int32_t previous_in_flight_slot = kInvalidOutputSlot;
+	uint64_t output_generation = 0;
 	uint32_t device_count = 0;
 	bool initialized = false;
 	bool stop_requested = false;
 	bool start_complete = false;
 	bool start_succeeded = false;
+	bool submit_worker_exited = true;
+	bool fence_worker_exited = true;
+	bool surface_paused = false;
 	bool output_init_requested = false;
 	bool output_init_complete = false;
 	bool output_init_succeeded = false;
 	bool output_initialized = false;
 	bool native_fence_sync_available = false;
 	bool first_frame_submitted = false;
+	bool output_state_logged = false;
+	bool first_output_packet_queued = false;
+	bool first_output_packet_received = false;
+	bool first_output_fence_wait_logged = false;
+	bool first_output_fence_wait_completed = false;
+	bool first_qiyu_submit_started = false;
+	bool first_qiyu_submit_returned = false;
+	bool gl_semaphore_available = false;
+	bool gl_semaphore_fd_available = false;
+	uint64_t last_output_slot_timeout_log_ns = 0;
+	uint64_t last_stale_output_log_ns = 0;
+	OutputWorkerStage output_worker_stage = OutputWorkerStage::Idle;
+	OutputWorkerStage fence_worker_stage = OutputWorkerStage::Idle;
+	int64_t output_worker_frame_id = -1;
+	int64_t fence_worker_frame_id = -1;
 	uint32_t output_width = 0;
 	uint32_t output_height = 0;
 };
@@ -132,6 +168,10 @@ Runtime g_runtime;
 
 void
 driver_cancel_output_slot(int32_t slot_index);
+void
+driver_stop_vr_locked(bool clear_surface_pause);
+bool
+driver_start_vr_locked(ANativeWindow *window);
 
 class ScopedJNIEnv
 {
@@ -244,7 +284,6 @@ cache_bridge_methods(JNIEnv *env)
 	};
 	Method methods[] = {
 	    {"nativeGetDeviceInfo", "([I[F)Z", &g_runtime.get_device_info_method},
-	    {"nativePredictDisplayTime", "()F", &g_runtime.predict_display_time_method},
 	    {"nativePredictHeadPose", "(F[F[J)Z", &g_runtime.predict_head_pose_method},
 	    {"nativeGetControllerData", "([F[I)Z", &g_runtime.get_controller_data_method},
 	    {"nativeSubmitFrame", "(II[F[JF)Z", &g_runtime.submit_frame_method},
@@ -305,17 +344,6 @@ get_device_info(JNIEnv *env, qiyu_DeviceInfo *out_info)
 	env->DeleteLocalRef(dimensions);
 	env->DeleteLocalRef(frusta);
 	return success;
-}
-
-float
-predict_display_time(JNIEnv *env)
-{
-	const jfloat prediction =
-	    env->CallStaticFloatMethod(g_runtime.java_class, g_runtime.predict_display_time_method);
-	if (!check_jni_result(env, "nativePredictDisplayTime")) {
-		return -1.0f;
-	}
-	return prediction;
 }
 
 bool
@@ -500,6 +528,11 @@ create_output_gl(EGLDisplay display, EGLint egl_major, EGLint egl_minor, bool *o
 	const bool has_native_fence = has_egl_extension(extensions, "EGL_ANDROID_native_fence_sync");
 	const bool has_khr_wait_sync = has_egl_extension(extensions, "EGL_KHR_wait_sync");
 	const bool has_core_wait_sync = egl_major > 1 || (egl_major == 1 && egl_minor >= 5);
+	const char *gl_extensions = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
+	g_runtime.gl_semaphore_available = has_egl_extension(gl_extensions, "GL_EXT_semaphore");
+	g_runtime.gl_semaphore_fd_available = has_egl_extension(gl_extensions, "GL_EXT_semaphore_fd");
+	U_LOG_W("Qiyu GLES sync extensions: GL_EXT_semaphore=%d GL_EXT_semaphore_fd=%d",
+	        g_runtime.gl_semaphore_available, g_runtime.gl_semaphore_fd_available);
 	if (!has_native_buffer) {
 		U_LOG_E("Qiyu output requires EGL_ANDROID_image_native_buffer");
 		return false;
@@ -538,8 +571,11 @@ create_output_gl(EGLDisplay display, EGLint egl_major, EGLint egl_minor, bool *o
 	}
 
 	const EGLint image_attributes[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
-	for (OutputSlot &slot : g_runtime.output_slots) {
-		for (OutputImage &image : slot.eyes) {
+	for (size_t slot_index = 0; slot_index < g_runtime.output_slots.size(); ++slot_index) {
+		OutputSlot &slot = g_runtime.output_slots[slot_index];
+		for (size_t eye_index = 0; eye_index < sizeof(slot.eyes) / sizeof(slot.eyes[0]); ++eye_index) {
+			OutputImage &image = slot.eyes[eye_index];
+			U_LOG_W("Binding Qiyu output AHardwareBuffer at slot %zu eye %zu", slot_index, eye_index);
 			EGLClientBuffer client_buffer = g_runtime.get_native_client_buffer(image.buffer);
 			if (client_buffer == nullptr) {
 				U_LOG_E("eglGetNativeClientBufferANDROID failed for a Qiyu output buffer");
@@ -565,6 +601,7 @@ create_output_gl(EGLDisplay display, EGLint egl_major, EGLint egl_minor, bool *o
 				destroy_output_gl(display);
 				return false;
 			}
+			U_LOG_W("Bound Qiyu output AHardwareBuffer at slot %zu eye %zu", slot_index, eye_index);
 		}
 	}
 	return true;
@@ -591,6 +628,46 @@ wait_for_vulkan(EGLDisplay display, int *fence_fd)
 	g_runtime.destroy_sync(display, sync);
 	if (waited != EGL_TRUE) {
 		U_LOG_E("eglWaitSyncKHR failed for the Vulkan output fence: 0x%x", eglGetError());
+		return false;
+	}
+	return true;
+}
+
+bool
+wait_for_native_fence_fd(int fence_fd, int timeout_ms)
+{
+	if (fence_fd < 0) {
+		return true;
+	}
+
+	pollfd descriptor{};
+	descriptor.fd = fence_fd;
+	descriptor.events = POLLIN;
+	int result;
+	do {
+		result = poll(&descriptor, 1, timeout_ms);
+	} while (result < 0 && errno == EINTR);
+
+	return result > 0 && (descriptor.revents & (POLLIN | POLLERR | POLLHUP)) != 0;
+}
+
+bool
+native_fence_is_signaled(int fence_fd)
+{
+	return wait_for_native_fence_fd(fence_fd, 0);
+}
+
+bool
+wait_for_vulkan_fence(struct vk_bundle *vk, VkFence fence)
+{
+	if (vk == nullptr || fence == VK_NULL_HANDLE) {
+		return false;
+	}
+
+	const VkResult result = vk->vkWaitForFences(vk->device, 1, &fence, VK_TRUE, UINT64_MAX);
+	vk->vkDestroyFence(vk->device, fence, nullptr);
+	if (result != VK_SUCCESS) {
+		U_LOG_E("Could not wait for Qiyu output fence on the submit thread: %d", result);
 		return false;
 	}
 	return true;
@@ -632,6 +709,112 @@ call_submit_frame(JNIEnv *env, const OutputPacket &packet, const FrameSnapshot &
 	env->DeleteLocalRef(pose);
 	env->DeleteLocalRef(metadata);
 	return success;
+}
+
+void
+qiyu_fence_worker()
+{
+	uint64_t timing_window_start_ns = 0;
+	uint64_t fence_wait_total_ns = 0;
+	uint64_t fence_wait_max_ns = 0;
+	uint32_t timing_frame_count = 0;
+	uint32_t cpu_fence_frame_count = 0;
+
+	for (;;) {
+		OutputPacket packet{};
+		{
+			std::unique_lock<std::mutex> lock(g_runtime.mutex);
+			g_runtime.condition.wait(lock, [] { return g_runtime.stop_requested || !g_runtime.output_queue.empty(); });
+			if (g_runtime.stop_requested && g_runtime.output_queue.empty()) {
+				break;
+			}
+			packet = g_runtime.output_queue.front();
+			g_runtime.output_queue.pop_front();
+			g_runtime.fence_worker_stage = OutputWorkerStage::WaitingForFence;
+			g_runtime.fence_worker_frame_id = packet.frame_id;
+		}
+
+		const uint64_t fence_wait_start_ns = os_monotonic_get_ns();
+		bool fence_ready = true;
+		if (packet.vk_fence != VK_NULL_HANDLE) {
+			{
+				std::lock_guard<std::mutex> lock(g_runtime.mutex);
+				if (!g_runtime.first_output_fence_wait_logged) {
+					g_runtime.first_output_fence_wait_logged = true;
+					U_LOG_W("Qiyu fence worker is waiting for its first Vulkan output fence");
+				}
+			}
+			packet.used_cpu_fence = true;
+			fence_ready = wait_for_vulkan_fence(g_runtime.output_vk, packet.vk_fence);
+			packet.vk_fence = VK_NULL_HANDLE;
+			bool log_fence_completion = false;
+			{
+				std::lock_guard<std::mutex> lock(g_runtime.mutex);
+				if (!g_runtime.first_output_fence_wait_completed) {
+					g_runtime.first_output_fence_wait_completed = true;
+					log_fence_completion = true;
+				}
+			}
+			if (log_fence_completion) {
+				U_LOG_W("First Qiyu Vulkan fence wait completed: frame=%lld ready=%d",
+				        static_cast<long long>(packet.frame_id), fence_ready);
+			}
+		}
+		packet.fence_wait_ns = os_monotonic_get_ns() - fence_wait_start_ns;
+
+		bool queued_ready_packet = false;
+		{
+			std::lock_guard<std::mutex> lock(g_runtime.mutex);
+			OutputSlot &slot = g_runtime.output_slots[packet.slot];
+			if (fence_ready && !g_runtime.stop_requested) {
+				slot.state = OutputSlotState::Ready;
+				g_runtime.ready_output_queue.push_back(packet);
+				queued_ready_packet = true;
+			} else {
+				slot.state = OutputSlotState::Free;
+			}
+			g_runtime.fence_worker_stage = OutputWorkerStage::Idle;
+			g_runtime.fence_worker_frame_id = -1;
+		}
+		if (!queued_ready_packet && packet.fence_fd >= 0) {
+			close(packet.fence_fd);
+		}
+		if (!fence_ready) {
+			U_LOG_E("Could not wait for Qiyu output frame %lld before submission",
+			        static_cast<long long>(packet.frame_id));
+		}
+
+		if (fence_ready) {
+			if (timing_window_start_ns == 0) {
+				timing_window_start_ns = fence_wait_start_ns;
+			}
+			fence_wait_total_ns += packet.fence_wait_ns;
+			fence_wait_max_ns = std::max(fence_wait_max_ns, packet.fence_wait_ns);
+			++timing_frame_count;
+			cpu_fence_frame_count += packet.used_cpu_fence ? 1 : 0;
+			const uint64_t now_ns = os_monotonic_get_ns();
+			if (now_ns - timing_window_start_ns >= 1000000000) {
+				const double frame_count = static_cast<double>(timing_frame_count);
+				U_LOG_W("Qiyu fence worker timing: frames=%u cpu_fence=%u wait_avg/max_ms=%.2f/%.2f",
+				        timing_frame_count, cpu_fence_frame_count,
+				        static_cast<double>(fence_wait_total_ns) / frame_count / 1000000.0,
+				        static_cast<double>(fence_wait_max_ns) / 1000000.0);
+				timing_window_start_ns = now_ns;
+				fence_wait_total_ns = 0;
+				fence_wait_max_ns = 0;
+				timing_frame_count = 0;
+				cpu_fence_frame_count = 0;
+			}
+		}
+		g_runtime.condition.notify_all();
+	}
+	{
+		std::lock_guard<std::mutex> lock(g_runtime.mutex);
+		g_runtime.fence_worker_exited = true;
+		g_runtime.fence_worker_stage = OutputWorkerStage::Idle;
+		g_runtime.fence_worker_frame_id = -1;
+	}
+	g_runtime.condition.notify_all();
 }
 
 void
@@ -688,16 +871,25 @@ qiyu_worker(ANativeWindow *window)
 
 	if (started) {
 		int32_t previous_slot = kInvalidOutputSlot;
+		int32_t older_slot = kInvalidOutputSlot;
 		uint64_t last_update_ns = 0;
+		uint64_t last_submit_failure_log_ns = 0;
+		uint64_t timing_window_start_ns = 0;
+		uint64_t qiyu_call_total_ns = 0;
+		uint64_t qiyu_call_max_ns = 0;
+		uint32_t timing_frame_count = 0;
+		uint32_t stale_frames_dropped_since_log = 0;
 		for (;;) {
 			OutputPacket packet;
 			FrameSnapshot snapshot;
 			bool initialize_output = false;
+			uint32_t stale_frames_dropped = 0;
+			bool released_stale_slot = false;
 			{
 				std::unique_lock<std::mutex> lock(g_runtime.mutex);
 				g_runtime.condition.wait(lock, [] {
 					return g_runtime.stop_requested || g_runtime.output_init_requested ||
-					       !g_runtime.output_queue.empty();
+					       !g_runtime.ready_output_queue.empty();
 				});
 				if (g_runtime.stop_requested) {
 					break;
@@ -706,10 +898,43 @@ qiyu_worker(ANativeWindow *window)
 					g_runtime.output_init_requested = false;
 					initialize_output = true;
 				} else {
-					packet = g_runtime.output_queue.front();
-					g_runtime.output_queue.pop_front();
+					while (g_runtime.ready_output_queue.size() > 1) {
+						const OutputPacket &stale_packet = g_runtime.ready_output_queue.front();
+						if (!stale_packet.used_cpu_fence && !native_fence_is_signaled(stale_packet.fence_fd)) {
+							break;
+						}
+						OutputPacket discarded = stale_packet;
+						g_runtime.ready_output_queue.pop_front();
+						if (discarded.fence_fd >= 0) {
+							close(discarded.fence_fd);
+						}
+						g_runtime.output_slots[discarded.slot].state = OutputSlotState::Free;
+						++stale_frames_dropped;
+						released_stale_slot = true;
+					}
+					packet = g_runtime.ready_output_queue.front();
+					g_runtime.ready_output_queue.pop_front();
 					g_runtime.output_slots[packet.slot].state = OutputSlotState::Submitting;
+					g_runtime.output_worker_stage = OutputWorkerStage::Submitting;
+					g_runtime.output_worker_frame_id = packet.frame_id;
 					snapshot = packet.snapshot;
+					if (!g_runtime.first_output_packet_received) {
+						g_runtime.first_output_packet_received = true;
+						U_LOG_W("Qiyu submit thread received its first output packet (frame id %lld)",
+						        static_cast<long long>(packet.frame_id));
+					}
+				}
+			}
+			if (released_stale_slot) {
+				g_runtime.condition.notify_all();
+			}
+			if (stale_frames_dropped > 0) {
+				stale_frames_dropped_since_log += stale_frames_dropped;
+				const uint64_t now_ns = os_monotonic_get_ns();
+				if (now_ns - g_runtime.last_stale_output_log_ns >= 1000000000) {
+					g_runtime.last_stale_output_log_ns = now_ns;
+					U_LOG_W("Qiyu submit worker dropped stale ready frames=%u", stale_frames_dropped_since_log);
+					stale_frames_dropped_since_log = 0;
 				}
 			}
 
@@ -717,6 +942,7 @@ qiyu_worker(ANativeWindow *window)
 				bool native_fence_sync_available = false;
 				const bool output_created =
 				    create_output_gl(display, egl_major, egl_minor, &native_fence_sync_available);
+				U_LOG_W("Qiyu GLES output initialization returned %d", output_created);
 				{
 					std::lock_guard<std::mutex> lock(g_runtime.mutex);
 					g_runtime.output_init_succeeded = output_created;
@@ -728,7 +954,17 @@ qiyu_worker(ANativeWindow *window)
 				continue;
 			}
 
-			const bool fence_ready = packet.fence_waited || wait_for_vulkan(display, &packet.fence_fd);
+			const bool fence_ready =
+			    packet.fence_fd < 0 || wait_for_vulkan(display, &packet.fence_fd);
+			{
+				std::lock_guard<std::mutex> lock(g_runtime.mutex);
+				g_runtime.output_worker_stage =
+				    fence_ready && snapshot.frame_id == packet.frame_id ? OutputWorkerStage::Submitting
+				                                                        : OutputWorkerStage::Idle;
+				if (g_runtime.output_worker_stage == OutputWorkerStage::Idle) {
+					g_runtime.output_worker_frame_id = -1;
+				}
+			}
 			bool submitted = false;
 			if (snapshot.frame_id == packet.frame_id && fence_ready) {
 				const uint64_t now_ns = os_monotonic_get_ns();
@@ -736,10 +972,59 @@ qiyu_worker(ANativeWindow *window)
 				    last_update_ns == 0 ? 0.0f
 				                        : static_cast<float>(now_ns - last_update_ns) / 1000000000.0f;
 				last_update_ns = now_ns;
-				std::lock_guard<std::mutex> lock(g_runtime.mutex);
+				bool log_submit_start = false;
+				{
+					std::lock_guard<std::mutex> lock(g_runtime.mutex);
+					if (!g_runtime.first_qiyu_submit_started) {
+						g_runtime.first_qiyu_submit_started = true;
+						log_submit_start = true;
+					}
+				}
+				if (log_submit_start) {
+					U_LOG_W("Calling qiyu_SubmitFrame for the first composed frame %lld",
+					        static_cast<long long>(packet.frame_id));
+				}
+				const uint64_t qiyu_call_start_ns = os_monotonic_get_ns();
 				ScopedJNIEnv scoped_env(g_runtime.vm);
 				submitted = scoped_env.get() != nullptr &&
 				            call_submit_frame(scoped_env.get(), packet, snapshot, delta_time);
+				const uint64_t qiyu_call_end_ns = os_monotonic_get_ns();
+				bool log_submit_return = false;
+				{
+					std::lock_guard<std::mutex> lock(g_runtime.mutex);
+					if (!g_runtime.first_qiyu_submit_returned) {
+						g_runtime.first_qiyu_submit_returned = true;
+						log_submit_return = true;
+					}
+					g_runtime.output_worker_stage = OutputWorkerStage::Idle;
+					g_runtime.output_worker_frame_id = -1;
+				}
+				if (log_submit_return) {
+					U_LOG_W("qiyu_SubmitFrame returned for the first composed frame: accepted=%d", submitted);
+				}
+				if (timing_window_start_ns == 0) {
+					timing_window_start_ns = qiyu_call_start_ns;
+				}
+				const uint64_t qiyu_call_ns = qiyu_call_end_ns - qiyu_call_start_ns;
+				qiyu_call_total_ns += qiyu_call_ns;
+				qiyu_call_max_ns = std::max(qiyu_call_max_ns, qiyu_call_ns);
+				++timing_frame_count;
+				if (qiyu_call_end_ns - timing_window_start_ns >= 1000000000) {
+					const double frame_count = static_cast<double>(timing_frame_count);
+					U_LOG_W("Qiyu submit worker timing: frames=%u qiyu_call_avg/max_ms=%.2f/%.2f",
+					        timing_frame_count,
+					        static_cast<double>(qiyu_call_total_ns) / frame_count / 1000000.0,
+					        static_cast<double>(qiyu_call_max_ns) / 1000000.0);
+					timing_window_start_ns = qiyu_call_end_ns;
+					qiyu_call_total_ns = 0;
+					qiyu_call_max_ns = 0;
+					timing_frame_count = 0;
+				}
+				if (!submitted && now_ns - last_submit_failure_log_ns >= 1000000000) {
+					U_LOG_E("Qiyu did not accept composed frame %lld",
+					        static_cast<long long>(packet.frame_id));
+					last_submit_failure_log_ns = now_ns;
+				}
 			} else {
 				U_LOG_E("Could not find the matching Qiyu frame snapshot or wait for its Vulkan fence");
 			}
@@ -748,6 +1033,7 @@ qiyu_worker(ANativeWindow *window)
 			}
 
 			bool log_first_submitted = false;
+			bool released_slot = false;
 			{
 				std::lock_guard<std::mutex> lock(g_runtime.mutex);
 				OutputSlot &slot = g_runtime.output_slots[packet.slot];
@@ -757,14 +1043,20 @@ qiyu_worker(ANativeWindow *window)
 						g_runtime.first_frame_submitted = true;
 						log_first_submitted = true;
 					}
-					if (previous_slot != kInvalidOutputSlot && previous_slot != packet.slot) {
-						g_runtime.output_slots[previous_slot].state = OutputSlotState::Free;
+					if (older_slot != kInvalidOutputSlot && older_slot != packet.slot) {
+						g_runtime.output_slots[older_slot].state = OutputSlotState::Free;
+						released_slot = true;
 					}
+					older_slot = previous_slot;
 					previous_slot = packet.slot;
 					g_runtime.previous_in_flight_slot = packet.slot;
 				} else {
 					slot.state = OutputSlotState::Free;
+					released_slot = true;
 				}
+			}
+			if (released_slot) {
+				g_runtime.condition.notify_all();
 			}
 			if (log_first_submitted) {
 				U_LOG_I("Qiyu accepted the first composed frame (frame id %lld)",
@@ -772,21 +1064,37 @@ qiyu_worker(ANativeWindow *window)
 			}
 		}
 
+		if (stale_frames_dropped_since_log > 0) {
+			U_LOG_W("Qiyu submit worker dropped stale ready frames=%u", stale_frames_dropped_since_log);
+		}
+
+		std::deque<OutputPacket> pending_ready_packets;
 		{
 			std::lock_guard<std::mutex> lock(g_runtime.mutex);
+			g_runtime.output_worker_stage = OutputWorkerStage::EndingVR;
+			g_runtime.output_worker_frame_id = -1;
+		}
+		{
 			ScopedJNIEnv scoped_env(g_runtime.vm);
 			if (scoped_env.get() == nullptr ||
 			    !call_boolean_method(scoped_env.get(), g_runtime.end_vr_method, "nativeEndVR")) {
 				U_LOG_E("Qiyu SDK failed to end VR");
 			}
-			for (OutputPacket &packet : g_runtime.output_queue) {
-				if (packet.fence_fd >= 0) {
-					close(packet.fence_fd);
-				}
-				g_runtime.output_slots[packet.slot].state = OutputSlotState::Free;
-			}
-			g_runtime.output_queue.clear();
+		}
+		{
+			std::lock_guard<std::mutex> lock(g_runtime.mutex);
+			pending_ready_packets.swap(g_runtime.ready_output_queue);
 			g_runtime.previous_in_flight_slot = kInvalidOutputSlot;
+		}
+		for (OutputPacket &packet : pending_ready_packets) {
+			if (packet.fence_fd >= 0) {
+				close(packet.fence_fd);
+			}
+			if (packet.vk_fence != VK_NULL_HANDLE) {
+				wait_for_vulkan_fence(g_runtime.output_vk, packet.vk_fence);
+			}
+			std::lock_guard<std::mutex> lock(g_runtime.mutex);
+			g_runtime.output_slots[packet.slot].state = OutputSlotState::Free;
 		}
 		destroy_output_gl(display);
 	}
@@ -803,6 +1111,13 @@ qiyu_worker(ANativeWindow *window)
 	}
 
 	ANativeWindow_release(window);
+	{
+		std::lock_guard<std::mutex> lock(g_runtime.mutex);
+		g_runtime.submit_worker_exited = true;
+		g_runtime.output_worker_stage = OutputWorkerStage::Idle;
+		g_runtime.output_worker_frame_id = -1;
+	}
+	g_runtime.condition.notify_all();
 }
 
 void
@@ -820,7 +1135,6 @@ destroy_output_slot_vulkan(struct vk_bundle *vk, OutputSlot &slot)
 		image.egl_image = EGL_NO_IMAGE_KHR;
 	}
 	slot.state = OutputSlotState::Free;
-	slot.external_owned = false;
 }
 
 bool
@@ -831,15 +1145,15 @@ allocate_output_image(struct vk_bundle *vk, uint32_t width, uint32_t height, Out
 	buffer_description.height = height;
 	buffer_description.layers = 1;
 	buffer_description.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
-	buffer_description.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER;
+	buffer_description.usage =
+	    AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
 	if (AHardwareBuffer_allocate(&buffer_description, &out_image->buffer) != 0) {
 		U_LOG_E("AHardwareBuffer_allocate failed for a Qiyu eye image");
 		return false;
 	}
 
 	xrt_swapchain_create_info info{};
-	info.bits = static_cast<xrt_swapchain_usage_bits>(XRT_SWAPCHAIN_USAGE_COLOR | XRT_SWAPCHAIN_USAGE_SAMPLED |
-	                                                  XRT_SWAPCHAIN_USAGE_TRANSFER_DST);
+	info.bits = static_cast<xrt_swapchain_usage_bits>(XRT_SWAPCHAIN_USAGE_COLOR | XRT_SWAPCHAIN_USAGE_SAMPLED);
 	info.format = VK_FORMAT_R8G8B8A8_UNORM;
 	info.sample_count = 1;
 	info.width = width;
@@ -849,8 +1163,10 @@ allocate_output_image(struct vk_bundle *vk, uint32_t width, uint32_t height, Out
 	info.mip_count = 1;
 
 	xrt_image_native native_image{};
-	native_image.handle = out_image->buffer;
-	if (vk_ic_from_natives(vk, &info, &native_image, 1, &out_image->vkic) != VK_SUCCESS) {
+	native_image.handle = u_graphics_buffer_ref(out_image->buffer);
+	const VkResult import_result = vk_ic_from_natives(vk, &info, &native_image, 1, &out_image->vkic);
+	u_graphics_buffer_unref(&native_image.handle);
+	if (import_result != VK_SUCCESS) {
 		U_LOG_E("Could not import a Qiyu AHardwareBuffer into Vulkan");
 		AHardwareBuffer_release(out_image->buffer);
 		out_image->buffer = nullptr;
@@ -930,6 +1246,9 @@ driver_init_output(struct vk_bundle *vk, uint32_t width, uint32_t height)
 		}
 	}
 	U_LOG_I("Qiyu AHardwareBuffer output ring initialized: %ux%u, %zu slots", width, height, kOutputSlotCount);
+	U_LOG_W("Qiyu Vulkan/GLES sync support: Vulkan semaphore opaque-fd=%d sync-fd=%d; GLES semaphore-fd=%d; EGL native-fence=%d",
+	        vk->external.binary_semaphore_opaque_fd, vk->external.binary_semaphore_sync_fd,
+	        g_runtime.gl_semaphore_fd_available, g_runtime.native_fence_sync_available);
 	return true;
 }
 
@@ -937,20 +1256,49 @@ bool
 driver_output_enabled(void)
 {
 	std::lock_guard<std::mutex> lock(g_runtime.mutex);
+	if (g_runtime.output_init_complete && !g_runtime.output_state_logged) {
+		g_runtime.output_state_logged = true;
+		U_LOG_W("Qiyu output state: started=%d initialized=%d dimensions=%ux%u",
+		        g_runtime.start_succeeded, g_runtime.output_initialized, g_runtime.output_width,
+		        g_runtime.output_height);
+	}
 	return g_runtime.start_succeeded && g_runtime.output_initialized;
 }
 
 int32_t
 driver_acquire_output_slot(void)
 {
-	std::lock_guard<std::mutex> lock(g_runtime.mutex);
+	std::unique_lock<std::mutex> lock(g_runtime.mutex);
 	if (!g_runtime.start_succeeded || !g_runtime.output_initialized) {
+		return kInvalidOutputSlot;
+	}
+	const auto slot_available_or_stopping = [] {
+		if (g_runtime.stop_requested || !g_runtime.start_succeeded || !g_runtime.output_initialized) {
+			return true;
+		}
+		for (const OutputSlot &slot : g_runtime.output_slots) {
+			if (slot.state == OutputSlotState::Free) {
+				return true;
+			}
+		}
+		return false;
+	};
+	if (!g_runtime.condition.wait_for(lock, kOutputSlotAcquireTimeout, slot_available_or_stopping)) {
+		const uint64_t now_ns = os_monotonic_get_ns();
+		if (now_ns - g_runtime.last_output_slot_timeout_log_ns >= 1000000000) {
+			g_runtime.last_output_slot_timeout_log_ns = now_ns;
+			U_LOG_E("Timed out waiting for a free Qiyu output slot; skipping the frame");
+		}
+		return kInvalidOutputSlot;
+	}
+	if (g_runtime.stop_requested || !g_runtime.start_succeeded || !g_runtime.output_initialized) {
 		return kInvalidOutputSlot;
 	}
 	for (size_t i = 0; i < g_runtime.output_slots.size(); ++i) {
 		OutputSlot &slot = g_runtime.output_slots[i];
 		if (slot.state == OutputSlotState::Free) {
 			slot.state = OutputSlotState::Reserved;
+			slot.generation = g_runtime.output_generation;
 			return static_cast<int32_t>(i);
 		}
 	}
@@ -958,105 +1306,69 @@ driver_acquire_output_slot(void)
 }
 
 bool
-driver_record_output_copy(int32_t slot_index,
-                          VkCommandBuffer command_buffer,
-                          VkImage left_source,
-                          VkImage right_source,
-                          VkExtent2D extent,
-                          VkImageLayout source_layout)
+driver_prepare_output_slot(int32_t slot_index, VkCommandBuffer cmd)
 {
-	if (slot_index < 0 || static_cast<size_t>(slot_index) >= kOutputSlotCount || command_buffer == VK_NULL_HANDLE ||
-	    left_source == VK_NULL_HANDLE || right_source == VK_NULL_HANDLE || extent.width == 0 ||
-	    extent.height == 0) {
+	if (slot_index < 0 || static_cast<size_t>(slot_index) >= kOutputSlotCount || cmd == VK_NULL_HANDLE) {
 		return false;
 	}
 
-	VkImage destinations[2]{};
-	bool external_owned = false;
-	uint32_t queue_family = VK_QUEUE_FAMILY_IGNORED;
 	struct vk_bundle *vk = nullptr;
+	VkImage images[QIYU_OUTPUT_EYE_COUNT] = {};
+	bool ever_used = false;
 	{
 		std::lock_guard<std::mutex> lock(g_runtime.mutex);
 		OutputSlot &slot = g_runtime.output_slots[slot_index];
-		if (slot.state != OutputSlotState::Reserved || !g_runtime.output_initialized ||
-		    g_runtime.output_vk == nullptr) {
+		if (slot.state != OutputSlotState::Reserved || g_runtime.stop_requested ||
+		    slot.generation != g_runtime.output_generation || g_runtime.output_vk == nullptr) {
 			return false;
 		}
-		if (extent.width != g_runtime.output_width || extent.height != g_runtime.output_height) {
-			U_LOG_E("Qiyu scratch image extent does not match the output ring");
-			return false;
-		}
-		external_owned = slot.external_owned;
 		vk = g_runtime.output_vk;
-		queue_family = vk->main_queue->family_index;
-		destinations[0] = slot.eyes[0].vkic.images[0].handle;
-		destinations[1] = slot.eyes[1].vkic.images[0].handle;
+		ever_used = slot.ever_used;
+		for (uint32_t eye = 0; eye < QIYU_OUTPUT_EYE_COUNT; ++eye) {
+			images[eye] = slot.eyes[eye].vkic.images[0].handle;
+			if (images[eye] == VK_NULL_HANDLE) {
+				return false;
+			}
+		}
 	}
 
-	const VkImage sources[] = {left_source, right_source};
-	VkImageMemoryBarrier barriers[4]{};
-	for (uint32_t i = 0; i < 2; ++i) {
-		barriers[i] = {
-		    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-		    .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-		    .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-		    .oldLayout = source_layout,
-		    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-		    .image = sources[i],
-		    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-		};
-		barriers[i + 2] = {
+	const VkImageSubresourceRange range = {
+	    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+	    .baseMipLevel = 0,
+	    .levelCount = 1,
+	    .baseArrayLayer = 0,
+	    .layerCount = 1,
+	};
+	VkImageMemoryBarrier acquire[QIYU_OUTPUT_EYE_COUNT] = {};
+	VkImageMemoryBarrier to_color_attachment[QIYU_OUTPUT_EYE_COUNT] = {};
+	for (uint32_t eye = 0; eye < QIYU_OUTPUT_EYE_COUNT; ++eye) {
+		acquire[eye] = {
 		    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
 		    .srcAccessMask = 0,
-		    .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		    .oldLayout = external_owned ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
-		    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		    .dstAccessMask = 0,
+		    .oldLayout = ever_used ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+		    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
 		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
-		    .dstQueueFamilyIndex = queue_family,
-		    .image = destinations[i],
-		    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+		    .dstQueueFamilyIndex = vk->main_queue->family_index,
+		    .image = images[eye],
+		    .subresourceRange = range,
 		};
-	}
-	vk->vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-	                         0, nullptr, 0, nullptr, 4, barriers);
-
-	for (uint32_t i = 0; i < 2; ++i) {
-		VkImageCopy copy{};
-		copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-		copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-		copy.extent = {extent.width, extent.height, 1};
-		vk->vkCmdCopyImage(command_buffer, sources[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destinations[i],
-		                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-	}
-
-	for (uint32_t i = 0; i < 2; ++i) {
-		barriers[i] = {
+		to_color_attachment[eye] = {
 		    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-		    .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-		    .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
-		    .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-		    .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		    .srcAccessMask = 0,
+		    .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+		    .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+		    .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-		    .image = sources[i],
-		    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-		};
-		barriers[i + 2] = {
-		    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-		    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		    .dstAccessMask = 0,
-		    .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-		    .srcQueueFamilyIndex = queue_family,
-		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
-		    .image = destinations[i],
-		    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+		    .image = images[eye],
+		    .subresourceRange = range,
 		};
 	}
-	vk->vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-	                         0, nullptr, 0, nullptr, 4, barriers);
+	vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+	                         0, 0, nullptr, 0, nullptr, QIYU_OUTPUT_EYE_COUNT, acquire);
+	vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+	                         0, 0, nullptr, 0, nullptr, QIYU_OUTPUT_EYE_COUNT, to_color_attachment);
 	return true;
 }
 
@@ -1072,12 +1384,13 @@ driver_submit_output_slot(int32_t slot_index, int64_t frame_id)
 	{
 		std::lock_guard<std::mutex> lock(g_runtime.mutex);
 		OutputSlot &slot = g_runtime.output_slots[slot_index];
-		if (slot.state != OutputSlotState::Reserved || g_runtime.output_vk == nullptr) {
+		if (slot.state != OutputSlotState::Reserved || slot.generation != g_runtime.output_generation ||
+		    g_runtime.output_vk == nullptr) {
 			return false;
 		}
-		slot.external_owned = true;
 		vk = g_runtime.output_vk;
 		use_native_fence = g_runtime.native_fence_sync_available;
+		slot.ever_used = true;
 	}
 
 	const VkExportFenceCreateInfo external_info = {
@@ -1096,8 +1409,11 @@ driver_submit_output_slot(int32_t slot_index, int64_t frame_id)
 		return false;
 	}
 
+	const VkSubmitInfo completion_submit = {
+	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	};
 	vk_queue_lock(vk->main_queue);
-	result = vk->vkQueueSubmit(vk->main_queue->queue, 0, nullptr, fence);
+	result = vk->vkQueueSubmit(vk->main_queue->queue, 1, &completion_submit, fence);
 	vk_queue_unlock(vk->main_queue);
 	if (result != VK_SUCCESS) {
 		U_LOG_E("Could not submit Qiyu output fence: %d", result);
@@ -1107,7 +1423,7 @@ driver_submit_output_slot(int32_t slot_index, int64_t frame_id)
 	}
 
 	int fence_fd = -1;
-	bool fence_waited = false;
+	VkFence queued_vk_fence = VK_NULL_HANDLE;
 	if (use_native_fence) {
 		const VkFenceGetFdInfoKHR get_fd_info = {
 		    .sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR,
@@ -1116,57 +1432,77 @@ driver_submit_output_slot(int32_t slot_index, int64_t frame_id)
 		};
 		result = vk->vkGetFenceFdKHR(vk->device, &get_fd_info, &fence_fd);
 	}
-	if (!use_native_fence || result != VK_SUCCESS || fence_fd < 0) {
-		const VkResult wait_result = vk->vkWaitForFences(vk->device, 1, &fence, VK_TRUE, UINT64_MAX);
-		if (wait_result == VK_SUCCESS) {
-			fence_waited = true;
-			if (use_native_fence) {
-				U_LOG_W("Could not export Qiyu output fence; Vulkan completion was waited on the CPU");
-				result = VK_SUCCESS;
-			}
-		} else {
-			U_LOG_E("Could not wait for Qiyu output fence: %d", wait_result);
+	if (use_native_fence && result == VK_SUCCESS && fence_fd >= 0) {
+		vk->vkDestroyFence(vk->device, fence, nullptr);
+	} else {
+		if (use_native_fence) {
+			U_LOG_W("Could not export Qiyu output fence; deferring the CPU wait to the submit thread");
 		}
-	}
-	vk->vkDestroyFence(vk->device, fence, nullptr);
-	if (!fence_waited && (result != VK_SUCCESS || fence_fd < 0)) {
-		U_LOG_E("Could not export Qiyu output fence: %d", result);
-		driver_cancel_output_slot(slot_index);
-		return false;
+		queued_vk_fence = fence;
 	}
 
+	bool queued = false;
+	bool release_reserved_slot = false;
 	{
 		std::lock_guard<std::mutex> lock(g_runtime.mutex);
 		OutputSlot &slot = g_runtime.output_slots[slot_index];
-		if (slot.state != OutputSlotState::Reserved || g_runtime.stop_requested) {
-			close(fence_fd);
-			slot.state = OutputSlotState::Free;
-			return false;
-		}
-		slot.state = OutputSlotState::Ready;
-		const FrameSnapshot *snapshot = nullptr;
-		for (const FrameSnapshot &candidate : g_runtime.snapshots) {
-			if (candidate.frame_id == frame_id) {
-				snapshot = &candidate;
-				break;
+		if (slot.state != OutputSlotState::Reserved || g_runtime.stop_requested ||
+		    slot.generation != g_runtime.output_generation) {
+			release_reserved_slot = slot.state == OutputSlotState::Reserved;
+		} else {
+			const FrameSnapshot *snapshot = nullptr;
+			for (const FrameSnapshot &candidate : g_runtime.snapshots) {
+				if (candidate.frame_id == frame_id) {
+					snapshot = &candidate;
+					break;
+				}
+			}
+			if (snapshot == nullptr) {
+				release_reserved_slot = true;
+				U_LOG_E("No predicted Qiyu pose snapshot for submitted frame %lld",
+				        static_cast<long long>(frame_id));
+			} else {
+				OutputPacket packet{};
+				packet.slot = slot_index;
+				packet.frame_id = frame_id;
+				packet.fence_fd = fence_fd;
+				packet.vk_fence = queued_vk_fence;
+				packet.snapshot = *snapshot;
+				g_runtime.output_queue.push_back(packet);
+				if (!g_runtime.first_output_packet_queued) {
+					g_runtime.first_output_packet_queued = true;
+					U_LOG_W("Compositor queued its first Qiyu output packet (frame id %lld)",
+					        static_cast<long long>(frame_id));
+				}
+				slot.state = OutputSlotState::Ready;
+				fence_fd = -1;
+				queued_vk_fence = VK_NULL_HANDLE;
+				queued = true;
 			}
 		}
-		if (snapshot == nullptr) {
-			close(fence_fd);
-			slot.state = OutputSlotState::Free;
-			U_LOG_E("No predicted Qiyu pose snapshot for submitted frame %lld",
-			        static_cast<long long>(frame_id));
-			return false;
-		}
-		OutputPacket packet{};
-		packet.slot = slot_index;
-		packet.frame_id = frame_id;
-		packet.fence_fd = fence_fd;
-		packet.fence_waited = fence_waited;
-		packet.snapshot = *snapshot;
-		g_runtime.output_queue.push_back(packet);
 	}
-	g_runtime.condition.notify_one();
+	if (fence_fd >= 0) {
+		if (!queued && queued_vk_fence == VK_NULL_HANDLE &&
+		    !wait_for_native_fence_fd(fence_fd, static_cast<int>(kOutputSlotAcquireTimeout.count()))) {
+			U_LOG_E("Could not safely recycle Qiyu output slot %d after dropping its frame", slot_index);
+			release_reserved_slot = false;
+		}
+		close(fence_fd);
+		fence_fd = -1;
+	}
+	if (queued_vk_fence != VK_NULL_HANDLE) {
+		if (!wait_for_vulkan_fence(vk, queued_vk_fence)) {
+			release_reserved_slot = false;
+		}
+		queued_vk_fence = VK_NULL_HANDLE;
+	}
+	if (!queued) {
+		if (release_reserved_slot) {
+			driver_cancel_output_slot(slot_index);
+		}
+		return false;
+	}
+	g_runtime.condition.notify_all();
 	return true;
 }
 
@@ -1176,27 +1512,124 @@ driver_cancel_output_slot(int32_t slot_index)
 	if (slot_index < 0 || static_cast<size_t>(slot_index) >= kOutputSlotCount) {
 		return;
 	}
+	bool released_slot = false;
+	{
+		std::lock_guard<std::mutex> lock(g_runtime.mutex);
+		if (g_runtime.output_slots[slot_index].state == OutputSlotState::Reserved) {
+			g_runtime.output_slots[slot_index].state = OutputSlotState::Free;
+			released_slot = true;
+		}
+	}
+	if (released_slot) {
+		g_runtime.condition.notify_all();
+	}
+}
+
+void
+driver_stop_vr_locked(bool clear_surface_pause)
+{
+	{
+		std::lock_guard<std::mutex> lock(g_runtime.mutex);
+		++g_runtime.output_generation;
+		if (clear_surface_pause) {
+			g_runtime.surface_paused = false;
+		}
+		if (!g_runtime.submit_thread.joinable() && !g_runtime.fence_thread.joinable()) {
+			g_runtime.start_complete = false;
+			g_runtime.start_succeeded = false;
+			g_runtime.output_initialized = false;
+			return;
+		}
+		g_runtime.stop_requested = true;
+	}
+	g_runtime.condition.notify_all();
+
+	const auto wait_started = std::chrono::steady_clock::now();
+	{
+		std::unique_lock<std::mutex> lock(g_runtime.mutex);
+		const auto workers_exited = [] {
+			return (!g_runtime.submit_thread.joinable() || g_runtime.submit_worker_exited) &&
+			       (!g_runtime.fence_thread.joinable() || g_runtime.fence_worker_exited);
+		};
+		while (!workers_exited()) {
+			if (g_runtime.condition.wait_for(lock, std::chrono::milliseconds(500)) != std::cv_status::timeout ||
+			    workers_exited()) {
+				continue;
+			}
+			const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+			                            std::chrono::steady_clock::now() - wait_started)
+			                            .count();
+			const OutputWorkerStage submit_stage = g_runtime.output_worker_stage;
+			const int64_t submit_frame_id = g_runtime.output_worker_frame_id;
+			const OutputWorkerStage fence_stage = g_runtime.fence_worker_stage;
+			const int64_t fence_frame_id = g_runtime.fence_worker_frame_id;
+			lock.unlock();
+			U_LOG_W("Qiyu worker shutdown still waiting after %lld ms: submit_stage=%d frame=%lld "
+			        "fence_stage=%d frame=%lld",
+			        static_cast<long long>(elapsed_ms), static_cast<int>(submit_stage),
+			        static_cast<long long>(submit_frame_id), static_cast<int>(fence_stage),
+			        static_cast<long long>(fence_frame_id));
+			lock.lock();
+		}
+	}
+
+	if (g_runtime.submit_thread.joinable()) {
+		g_runtime.submit_thread.join();
+	}
+	if (g_runtime.fence_thread.joinable()) {
+		g_runtime.fence_thread.join();
+	}
+
 	std::lock_guard<std::mutex> lock(g_runtime.mutex);
-	if (g_runtime.output_slots[slot_index].state == OutputSlotState::Reserved) {
-		g_runtime.output_slots[slot_index].state = OutputSlotState::Free;
+	g_runtime.start_complete = false;
+	g_runtime.start_succeeded = false;
+	g_runtime.output_initialized = false;
+	g_runtime.native_fence_sync_available = false;
+	g_runtime.output_init_requested = false;
+	g_runtime.output_init_complete = false;
+	g_runtime.output_init_succeeded = false;
+	for (OutputPacket &packet : g_runtime.output_queue) {
+		if (packet.fence_fd >= 0) {
+			close(packet.fence_fd);
+		}
+	}
+	for (OutputPacket &packet : g_runtime.ready_output_queue) {
+		if (packet.fence_fd >= 0) {
+			close(packet.fence_fd);
+		}
+	}
+	g_runtime.output_queue.clear();
+	g_runtime.ready_output_queue.clear();
+	g_runtime.output_worker_stage = OutputWorkerStage::Idle;
+	g_runtime.output_worker_frame_id = -1;
+	g_runtime.fence_worker_stage = OutputWorkerStage::Idle;
+	g_runtime.fence_worker_frame_id = -1;
+	g_runtime.previous_in_flight_slot = kInvalidOutputSlot;
+	for (OutputSlot &slot : g_runtime.output_slots) {
+		if (slot.state != OutputSlotState::Reserved) {
+			slot.state = OutputSlotState::Free;
+		}
 	}
 }
 
 void
 driver_destroy_output(void)
 {
+	std::lock_guard<std::mutex> lifecycle_lock(g_runtime.lifecycle_mutex);
 	struct vk_bundle *vk = nullptr;
 	{
 		std::lock_guard<std::mutex> lock(g_runtime.mutex);
+		g_runtime.stop_requested = true;
 		vk = g_runtime.output_vk;
 	}
+	g_runtime.condition.notify_all();
 	if (vk != nullptr) {
 		const VkResult result = vk->vkDeviceWaitIdle(vk->device);
 		if (result != VK_SUCCESS) {
 			U_LOG_E("vkDeviceWaitIdle failed while destroying the Qiyu output ring: %d", result);
 		}
 	}
-	qiyu_driver_stop_vr();
+	driver_stop_vr_locked(true);
 
 	std::array<OutputSlot, kOutputSlotCount> slots{};
 	{
@@ -1212,6 +1645,8 @@ driver_destroy_output(void)
 		g_runtime.output_vk = nullptr;
 		g_runtime.output_initialized = false;
 		g_runtime.native_fence_sync_available = false;
+		g_runtime.gl_semaphore_available = false;
+		g_runtime.gl_semaphore_fd_available = false;
 		g_runtime.output_init_requested = false;
 		g_runtime.output_init_complete = false;
 		g_runtime.output_init_succeeded = false;
@@ -1227,6 +1662,7 @@ driver_destroy_output(void)
 void
 device_released()
 {
+	std::lock_guard<std::mutex> lifecycle_lock(g_runtime.lifecycle_mutex);
 	bool release_sdk = false;
 	{
 		std::lock_guard<std::mutex> lock(g_runtime.mutex);
@@ -1236,7 +1672,7 @@ device_released()
 		release_sdk = g_runtime.device_count == 0 && g_runtime.initialized;
 	}
 	if (release_sdk) {
-		qiyu_driver_stop_vr();
+		driver_stop_vr_locked(true);
 		std::lock_guard<std::mutex> lock(g_runtime.mutex);
 		ScopedJNIEnv scoped_env(g_runtime.vm);
 		if (scoped_env.get() == nullptr ||
@@ -1263,39 +1699,81 @@ hmd_get_pose(xrt_device *, xrt_input_name name, int64_t at_timestamp_ns, xrt_spa
 
 	*out_relation = {};
 	qiyu_HeadPoseState pose_state{};
+	int64_t selected_delta_ns = INT64_MAX;
+	bool used_snapshot = false;
+	const char *pose_source = "snapshot";
+	float prediction_ms = -1.0f;
 	{
 		std::lock_guard<std::mutex> lock(g_runtime.mutex);
 		const FrameSnapshot *best = nullptr;
-		int64_t best_delta = INT64_MAX;
 		for (const FrameSnapshot &snapshot : g_runtime.snapshots) {
 			if (snapshot.frame_id < 0) {
 				continue;
 			}
 			const int64_t delta = std::llabs(snapshot.display_time_ns - at_timestamp_ns);
-			if (delta < best_delta) {
+			if (delta < selected_delta_ns) {
 				best = &snapshot;
-				best_delta = delta;
+				selected_delta_ns = delta;
 			}
 		}
-		if (best != nullptr) {
+
+		const int64_t snapshot_prediction_delta_ns =
+		    best == nullptr || best->head_pose.expectedDisplayTimeNs == 0
+		        ? INT64_MAX
+		        : std::llabs(static_cast<int64_t>(best->head_pose.expectedDisplayTimeNs) - at_timestamp_ns);
+		if (best != nullptr && selected_delta_ns <= 1000000 && snapshot_prediction_delta_ns <= 1000000) {
 			pose_state = best->head_pose;
+			used_snapshot = true;
 		} else if (g_runtime.initialized) {
 			ScopedJNIEnv scoped_env(g_runtime.vm);
 			JNIEnv *env = scoped_env.get();
 			if (env == nullptr) {
 				return XRT_ERROR_POSE_NOT_ACTIVE;
 			}
-			const float prediction_ms = predict_display_time(env);
-			if (!std::isfinite(prediction_ms) || prediction_ms < 0.0f ||
+			const int64_t now_ns = static_cast<int64_t>(os_monotonic_get_ns());
+			const int64_t prediction_offset_ns = at_timestamp_ns > now_ns ? at_timestamp_ns - now_ns : 0;
+			prediction_ms = static_cast<float>(prediction_offset_ns) / 1000000.0f;
+			pose_source = "predict";
+			if (!std::isfinite(prediction_ms) || prediction_ms > 1000.0f ||
 			    !predict_head_pose(env, prediction_ms, &pose_state)) {
-				return XRT_ERROR_POSE_NOT_ACTIVE;
+				if (best == nullptr) {
+					return XRT_ERROR_POSE_NOT_ACTIVE;
+				}
+				pose_state = best->head_pose;
+				pose_source = "snapshot-fallback";
+				static uint64_t last_snapshot_fallback_log_ns = 0;
+				const uint64_t now_log_ns = os_monotonic_get_ns();
+				if (now_log_ns - last_snapshot_fallback_log_ns >= 1000000000) {
+					U_LOG_W("Qiyu pose prediction failed; using nearest snapshot %lld ns from target",
+					        static_cast<long long>(selected_delta_ns));
+					last_snapshot_fallback_log_ns = now_log_ns;
+				}
 			}
 		} else {
-			return XRT_ERROR_POSE_NOT_ACTIVE;
+			if (best == nullptr) {
+				return XRT_ERROR_POSE_NOT_ACTIVE;
+			}
+			pose_state = best->head_pose;
+		}
+
+		head_pose_from_qiyu(pose_state.pose, out_relation->pose);
+		static uint64_t last_pose_lookup_log_ns = 0;
+		const uint64_t now_log_ns = os_monotonic_get_ns();
+		if (now_log_ns - last_pose_lookup_log_ns >= 250000000) {
+			const qiyu_Quaternion &raw = pose_state.pose.rotation;
+			const xrt_quat &converted = out_relation->pose.orientation;
+			U_LOG_W("Qiyu pose target=%lld source=%s pred_ms=%.3f snapshot_delta_ns=%lld pose_ns=%llu "
+			        "fetch_ns=%llu expected_ns=%llu raw_q=(%.5f,%.5f,%.5f,%.5f) xr_q=(%.5f,%.5f,%.5f,%.5f)",
+			        static_cast<long long>(at_timestamp_ns), used_snapshot ? "snapshot" : pose_source, prediction_ms,
+			        static_cast<long long>(selected_delta_ns),
+			        static_cast<unsigned long long>(pose_state.poseTimeStampNs),
+			        static_cast<unsigned long long>(pose_state.poseFetchTimeNs),
+			        static_cast<unsigned long long>(pose_state.expectedDisplayTimeNs), raw.x, raw.y, raw.z, raw.w,
+			        converted.x, converted.y, converted.z, converted.w);
+			last_pose_lookup_log_ns = now_log_ns;
 		}
 	}
 
-	head_pose_from_qiyu(pose_state.pose, out_relation->pose);
 	out_relation->relation_flags = static_cast<xrt_space_relation_flags>(
 	    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
 	    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT);
@@ -1388,6 +1866,89 @@ controller_get_pose(xrt_device *xdev, xrt_input_name name, int64_t, xrt_space_re
 	return XRT_SUCCESS;
 }
 
+bool
+driver_start_vr_locked(ANativeWindow *window)
+{
+	if (window == nullptr) {
+		return false;
+	}
+
+	std::unique_lock<std::mutex> lock(g_runtime.mutex);
+	if (!g_runtime.initialized) {
+		return false;
+	}
+	if (g_runtime.submit_thread.joinable()) {
+		return g_runtime.start_succeeded;
+	}
+
+	const bool rebuild_output_gl = g_runtime.output_vk != nullptr;
+	ANativeWindow_acquire(window);
+	g_runtime.stop_requested = false;
+	g_runtime.start_complete = false;
+	g_runtime.start_succeeded = false;
+	g_runtime.submit_worker_exited = false;
+	g_runtime.fence_worker_exited = true;
+	g_runtime.first_frame_submitted = false;
+	g_runtime.first_output_packet_queued = false;
+	g_runtime.first_output_packet_received = false;
+	g_runtime.first_output_fence_wait_logged = false;
+	g_runtime.first_output_fence_wait_completed = false;
+	g_runtime.first_qiyu_submit_started = false;
+	g_runtime.first_qiyu_submit_returned = false;
+	g_runtime.output_worker_stage = OutputWorkerStage::Idle;
+	g_runtime.output_worker_frame_id = -1;
+	g_runtime.fence_worker_stage = OutputWorkerStage::Idle;
+	g_runtime.fence_worker_frame_id = -1;
+	g_runtime.last_output_slot_timeout_log_ns = 0;
+	g_runtime.last_stale_output_log_ns = 0;
+	if (rebuild_output_gl) {
+		g_runtime.output_initialized = false;
+		g_runtime.output_init_requested = true;
+		g_runtime.output_init_complete = false;
+		g_runtime.output_init_succeeded = false;
+	}
+	try {
+		g_runtime.submit_thread = std::thread(qiyu_worker, window);
+	} catch (const std::system_error &error) {
+		ANativeWindow_release(window);
+		g_runtime.submit_worker_exited = true;
+		g_runtime.output_init_requested = false;
+		U_LOG_E("Could not start Qiyu worker thread: %s", error.what());
+		return false;
+	}
+	g_runtime.condition.wait(lock, [] { return g_runtime.start_complete; });
+	if (!g_runtime.start_succeeded) {
+		lock.unlock();
+		driver_stop_vr_locked(false);
+		return false;
+	}
+
+	g_runtime.fence_worker_exited = false;
+	try {
+		g_runtime.fence_thread = std::thread(qiyu_fence_worker);
+	} catch (const std::system_error &error) {
+		g_runtime.fence_worker_exited = true;
+		g_runtime.stop_requested = true;
+		lock.unlock();
+		g_runtime.condition.notify_all();
+		driver_stop_vr_locked(false);
+		U_LOG_E("Could not start Qiyu fence worker thread: %s", error.what());
+		return false;
+	}
+
+	if (rebuild_output_gl) {
+		g_runtime.condition.wait(lock,
+		                         [] { return g_runtime.output_init_complete || g_runtime.stop_requested; });
+		if (!g_runtime.output_init_succeeded) {
+			lock.unlock();
+			driver_stop_vr_locked(false);
+			return false;
+		}
+	}
+	g_runtime.surface_paused = false;
+	return true;
+}
+
 void
 controller_destroy(xrt_device *xdev)
 {
@@ -1416,14 +1977,22 @@ qiyu_driver_acquire_output_slot(void)
 }
 
 extern "C" bool
-qiyu_driver_record_output_copy(int32_t slot,
-                               VkCommandBuffer command_buffer,
-                               VkImage left_source,
-                               VkImage right_source,
-                               VkExtent2D extent,
-                               VkImageLayout source_layout)
+qiyu_driver_prepare_output_slot(int32_t slot, VkCommandBuffer cmd)
 {
-	return driver_record_output_copy(slot, command_buffer, left_source, right_source, extent, source_layout);
+	return driver_prepare_output_slot(slot, cmd);
+}
+
+extern "C" VkImage
+qiyu_driver_get_output_image(int32_t slot, uint32_t eye)
+{
+	if (slot < 0 || static_cast<size_t>(slot) >= kOutputSlotCount || eye >= QIYU_OUTPUT_EYE_COUNT) {
+		return VK_NULL_HANDLE;
+	}
+	std::lock_guard<std::mutex> lock(g_runtime.mutex);
+	if (!g_runtime.output_initialized) {
+		return VK_NULL_HANDLE;
+	}
+	return g_runtime.output_slots[slot].eyes[eye].vkic.images[0].handle;
 }
 
 extern "C" bool
@@ -1447,85 +2016,169 @@ qiyu_driver_destroy_output(void)
 extern "C" bool
 qiyu_driver_start_vr(ANativeWindow *window)
 {
+	std::lock_guard<std::mutex> lifecycle_lock(g_runtime.lifecycle_mutex);
+	return driver_start_vr_locked(window);
+}
+
+extern "C" void
+qiyu_driver_pause_vr(void)
+{
+	std::lock_guard<std::mutex> lifecycle_lock(g_runtime.lifecycle_mutex);
+	{
+		std::lock_guard<std::mutex> lock(g_runtime.mutex);
+		if (!g_runtime.initialized) {
+			return;
+		}
+		g_runtime.surface_paused = true;
+	}
+	driver_stop_vr_locked(false);
+}
+
+extern "C" bool
+qiyu_driver_resume_vr(ANativeWindow *window)
+{
 	if (window == nullptr) {
 		return false;
 	}
-
-	std::unique_lock<std::mutex> lock(g_runtime.mutex);
-	if (!g_runtime.initialized) {
-		return false;
+	std::lock_guard<std::mutex> lifecycle_lock(g_runtime.lifecycle_mutex);
+	{
+		std::lock_guard<std::mutex> lock(g_runtime.mutex);
+		if (!g_runtime.surface_paused) {
+			return true;
+		}
 	}
-	if (g_runtime.submit_thread.joinable()) {
-		return g_runtime.start_succeeded;
-	}
-	ANativeWindow_acquire(window);
-	g_runtime.stop_requested = false;
-	g_runtime.start_complete = false;
-	g_runtime.start_succeeded = false;
-	g_runtime.first_frame_submitted = false;
-	try {
-		g_runtime.submit_thread = std::thread(qiyu_worker, window);
-	} catch (const std::system_error &error) {
-		ANativeWindow_release(window);
-		U_LOG_E("Could not start Qiyu worker thread: %s", error.what());
-		return false;
-	}
-	g_runtime.condition.wait(lock, [] { return g_runtime.start_complete; });
-	return g_runtime.start_succeeded;
+	return driver_start_vr_locked(window);
 }
 
 extern "C" void
 qiyu_driver_stop_vr()
 {
-	{
-		std::lock_guard<std::mutex> lock(g_runtime.mutex);
-		if (!g_runtime.submit_thread.joinable()) {
-			return;
-		}
-		g_runtime.stop_requested = true;
-	}
-	g_runtime.condition.notify_all();
-	g_runtime.submit_thread.join();
-	std::lock_guard<std::mutex> lock(g_runtime.mutex);
-	g_runtime.start_complete = false;
-	g_runtime.start_succeeded = false;
-	g_runtime.output_initialized = false;
-	g_runtime.native_fence_sync_available = false;
-	g_runtime.output_init_requested = false;
-	g_runtime.output_init_complete = false;
-	g_runtime.output_init_succeeded = false;
+	std::lock_guard<std::mutex> lifecycle_lock(g_runtime.lifecycle_mutex);
+	driver_stop_vr_locked(true);
 }
 
 extern "C" bool
-qiyu_driver_capture_frame(int64_t frame_id, int64_t *out_display_time_ns)
+qiyu_driver_capture_frame(int64_t frame_id,
+                          int64_t desired_present_time_ns,
+                          int64_t frame_period_ns,
+                          int64_t *inout_predicted_display_time_ns,
+                          int64_t *out_present_to_display_offset_ns)
 {
 	std::lock_guard<std::mutex> lock(g_runtime.mutex);
-	if (!g_runtime.initialized) {
+	if (inout_predicted_display_time_ns == nullptr || out_present_to_display_offset_ns == nullptr) {
 		return false;
+	}
+
+	auto fallback = [&](const char *reason) {
+		const uint64_t now_ns = os_monotonic_get_ns();
+		int64_t display_time_ns = *inout_predicted_display_time_ns;
+		if (display_time_ns <= 0) {
+			const int64_t period_ns = frame_period_ns > 0 ? frame_period_ns : 1;
+			display_time_ns = now_ns <= static_cast<uint64_t>(INT64_MAX - period_ns)
+			                      ? static_cast<int64_t>(now_ns) + period_ns
+			                      : INT64_MAX;
+		}
+
+		FrameSnapshot snapshot{};
+		snapshot.frame_id = frame_id;
+		snapshot.display_time_ns = display_time_ns;
+		snapshot.prediction_ms =
+		    display_time_ns > static_cast<int64_t>(now_ns)
+		        ? static_cast<float>(display_time_ns - static_cast<int64_t>(now_ns)) / 1000000.0f
+		        : 0.0f;
+		snapshot.head_pose.pose.rotation.w = 1.0f;
+		const FrameSnapshot *latest = nullptr;
+		for (const FrameSnapshot &candidate : g_runtime.snapshots) {
+			if (candidate.frame_id >= 0 && (latest == nullptr || candidate.frame_id > latest->frame_id)) {
+				latest = &candidate;
+			}
+		}
+		if (latest != nullptr) {
+			snapshot.head_pose = latest->head_pose;
+		}
+		g_runtime.snapshots[g_runtime.snapshot_index++ % kSnapshotCount] = snapshot;
+		*inout_predicted_display_time_ns = display_time_ns;
+		*out_present_to_display_offset_ns =
+		    desired_present_time_ns > 0 ? display_time_ns - desired_present_time_ns : 0;
+
+		static uint64_t last_fallback_log_ns = 0;
+		if (now_ns - last_fallback_log_ns >= 1000000000) {
+			U_LOG_W("Using fallback Qiyu frame prediction for frame %lld: %s",
+			        static_cast<long long>(frame_id), reason);
+			last_fallback_log_ns = now_ns;
+		}
+		return true;
+	};
+
+	if (!g_runtime.initialized) {
+		return fallback("runtime not initialized");
+	}
+
+	static bool logged_device_frusta = false;
+	if (!logged_device_frusta) {
+		const qiyu_ViewFrustum *frusta[] = {&g_runtime.device_info.frustumLeftEye, &g_runtime.device_info.frustumRightEye};
+		for (uint32_t eye = 0; eye < 2; ++eye) {
+			const qiyu_ViewFrustum &f = *frusta[eye];
+			if (f.near <= 0.0f) {
+				U_LOG_E("Qiyu returned an invalid frustum while capturing the first frame");
+				break;
+			}
+			U_LOG_W("Qiyu eye %u frustum raw=(%.4f,%.4f,%.4f,%.4f; near=%.4f) fov=(%.4f,%.4f,%.4f,%.4f)",
+			        eye, f.left, f.right, f.top, f.bottom, f.near, std::atan2(f.left, f.near),
+			        std::atan2(f.right, f.near), std::atan2(f.top, f.near), std::atan2(f.bottom, f.near));
+		}
+		logged_device_frusta = true;
 	}
 
 	ScopedJNIEnv scoped_env(g_runtime.vm);
 	JNIEnv *env = scoped_env.get();
 	if (env == nullptr) {
-		return false;
+		return fallback("JNI environment unavailable");
 	}
-	const float prediction_ms = predict_display_time(env);
-	if (!std::isfinite(prediction_ms) || prediction_ms < 0.0f) {
-		return false;
+	if (desired_present_time_ns <= 0 || frame_period_ns <= 0) {
+		return fallback("invalid Monado frame timing");
 	}
-	const int64_t display_time_ns =
-	    static_cast<int64_t>(os_monotonic_get_ns() + static_cast<uint64_t>(prediction_ms * 1000000.0f));
+
+	const int64_t monado_display_time_ns = *inout_predicted_display_time_ns;
+	if (monado_display_time_ns <= 0) {
+		return fallback("invalid Monado display target");
+	}
+
+	// Use Monado's frame target: the Qiyu display predictor is about one second
+	// ahead on this device and would otherwise select a stale fallback pose.
+	const uint64_t prediction_reference_ns = os_monotonic_get_ns();
+	const uint64_t monado_target_ns = static_cast<uint64_t>(monado_display_time_ns);
+	const uint64_t prediction_offset_ns =
+	    monado_target_ns > prediction_reference_ns ? monado_target_ns - prediction_reference_ns : 0;
+	if (prediction_offset_ns > 1000000000) {
+		return fallback("Monado prediction horizon exceeds one second");
+	}
+	const float prediction_ms = static_cast<float>(prediction_offset_ns) / 1000000.0f;
+	qiyu_HeadPoseState head_pose{};
+	if (!predict_head_pose(env, prediction_ms, &head_pose)) {
+		return fallback("Qiyu head-pose prediction failed");
+	}
+
+	const int64_t present_to_display_offset_ns = monado_display_time_ns - desired_present_time_ns;
 	FrameSnapshot &snapshot = g_runtime.snapshots[g_runtime.snapshot_index++ % kSnapshotCount];
 	snapshot.frame_id = frame_id;
-	snapshot.display_time_ns = display_time_ns;
+	snapshot.display_time_ns = monado_display_time_ns;
 	snapshot.prediction_ms = prediction_ms;
-	if (!predict_head_pose(env, prediction_ms, &snapshot.head_pose)) {
-		snapshot.frame_id = -1;
-		return false;
+	snapshot.head_pose = head_pose;
+
+	static uint64_t last_pose_sample_log_ns = 0;
+	if (prediction_reference_ns - last_pose_sample_log_ns >= 250000000) {
+		const qiyu_Quaternion &q = head_pose.pose.rotation;
+		U_LOG_W("Qiyu pose sample frame=%lld predict_ms=%.2f target_ns=%lld pose_ns=%llu fetch_ns=%llu "
+		        "expected_ns=%llu status=0x%x q=(%.5f,%.5f,%.5f,%.5f)",
+		        static_cast<long long>(frame_id), prediction_ms, static_cast<long long>(monado_display_time_ns),
+		        static_cast<unsigned long long>(head_pose.poseTimeStampNs),
+		        static_cast<unsigned long long>(head_pose.poseFetchTimeNs),
+		        static_cast<unsigned long long>(head_pose.expectedDisplayTimeNs), head_pose.poseStatus, q.x, q.y, q.z,
+		        q.w);
+		last_pose_sample_log_ns = prediction_reference_ns;
 	}
-	if (out_display_time_ns != nullptr) {
-		*out_display_time_ns = display_time_ns;
-	}
+	*out_present_to_display_offset_ns = present_to_display_offset_ns;
 	return true;
 }
 
@@ -1563,6 +2216,7 @@ qiyu_hmd_create()
 	hmd->base.hmd->view_count = 2;
 	hmd->base.hmd->screens[0].w_pixels = width * 2;
 	hmd->base.hmd->screens[0].h_pixels = height;
+	hmd->base.hmd->screens[0].nominal_frame_interval_ns = 1000000000ULL / 72;
 	hmd->base.hmd->blend_modes[0] = XRT_BLEND_MODE_OPAQUE;
 	hmd->base.hmd->blend_mode_count = 1;
 	hmd->base.hmd->distortion.models = XRT_DISTORTION_MODEL_NONE;

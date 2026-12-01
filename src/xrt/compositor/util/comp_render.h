@@ -444,14 +444,20 @@ comp_render_gfx_add_target_view(struct comp_render_dispatch_data *data,
  * @param[in] layers Layers to render, see note.
  * @param[in] layer_count Number of elements in @p layers array.
  * @param[in] d Common render dispatch data
+ * @param[in] invert_source_y Whether to invert source images vertically
+ * @param[in] flip_output_y Whether to vertically flip the rendered output
  * @param[in] transition_to Desired image layout for target images
+ * @param[in] release_queue_family_index Queue family to release target images to, or ignored
  */
 void
 comp_render_gfx_layers(struct render_gfx *render,
                        const struct comp_layer *layers,
                        uint32_t layer_count,
                        const struct comp_render_dispatch_data *d,
-                       VkImageLayout transition_to);
+                       bool invert_source_y,
+                       bool flip_output_y,
+                       VkImageLayout transition_to,
+                       uint32_t release_queue_family_index);
 
 /*!
  * Writes the needed commands to the @ref render_gfx to do a full composition with distortion.

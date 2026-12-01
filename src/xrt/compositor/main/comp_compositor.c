@@ -239,10 +239,13 @@ compositor_predict_frame(struct xrt_compositor *xc,
 	    &predicted_display_time_ns); //
 
 #ifdef XRT_BUILD_DRIVER_QIYU
-	if (!qiyu_driver_capture_frame(frame_id, &predicted_display_time_ns)) {
+	int64_t qiyu_present_to_display_offset_ns = 0;
+	if (!qiyu_driver_capture_frame(frame_id, desired_present_time_ns, c->frame_interval_ns,
+	                               &predicted_display_time_ns, &qiyu_present_to_display_offset_ns)) {
 		COMP_ERROR(c, "Qiyu failed to capture the predicted frame pose");
 		return XRT_ERROR_POSE_NOT_ACTIVE;
 	}
+	comp_target_update_present_offset(c->target, frame_id, qiyu_present_to_display_offset_ns);
 #endif
 
 	c->frame.waited.id = frame_id;
@@ -1084,14 +1087,20 @@ compositor_init_renderer(struct comp_compositor *c)
 {
 	COMP_TRACE_MARKER();
 
-	c->r = comp_renderer_create(c, c->view_extents);
-
 #ifdef XRT_BUILD_DRIVER_QIYU
 	if (!qiyu_driver_init_output(&c->base.vk, c->view_extents.width, c->view_extents.height)) {
 		COMP_ERROR(c, "Failed to initialize the Qiyu AHardwareBuffer output ring");
 		return false;
 	}
 #endif
+
+	c->r = comp_renderer_create(c, c->view_extents);
+	if (c->r == NULL) {
+#ifdef XRT_BUILD_DRIVER_QIYU
+		qiyu_driver_destroy_output();
+#endif
+		return false;
+	}
 
 #ifdef XRT_FEATURE_WINDOW_PEEK
 	c->peek = comp_window_peek_create(c);
@@ -1177,15 +1186,24 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 
 	c->last_frame_time_ns = os_monotonic_get_ns();
 
+#ifdef XRT_BUILD_DRIVER_QIYU
+	double scale = 0.825;
+#else
 	double scale = c->settings.viewport_scale;
+#endif
 
 	if (scale > 2.0) {
 		scale = 2.0;
 		COMP_DEBUG(c, "Clamped scale to 200%%\n");
 	}
 
+#ifdef XRT_BUILD_DRIVER_QIYU
+	uint32_t w0 = (uint32_t)ceil(xdev->hmd->views[0].display.w_pixels * scale);
+	uint32_t h0 = (uint32_t)ceil(xdev->hmd->views[0].display.h_pixels * scale);
+#else
 	uint32_t w0 = (uint32_t)(xdev->hmd->views[0].display.w_pixels * scale);
 	uint32_t h0 = (uint32_t)(xdev->hmd->views[0].display.h_pixels * scale);
+#endif
 
 	c->view_extents.width = w0;
 	c->view_extents.height = h0;
@@ -1260,8 +1278,13 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 
 	// clang-format off
 	for (uint32_t i = 0; i < view_count; ++i) {
+#ifdef XRT_BUILD_DRIVER_QIYU
+		uint32_t w = (uint32_t)ceil(xdev->hmd->views[i].display.w_pixels * scale);
+		uint32_t h = (uint32_t)ceil(xdev->hmd->views[i].display.h_pixels * scale);
+#else
 		uint32_t w = (uint32_t)(xdev->hmd->views[i].display.w_pixels * scale);
 		uint32_t h = (uint32_t)(xdev->hmd->views[i].display.h_pixels * scale);
+#endif
 		uint32_t w_2 = xdev->hmd->views[i].display.w_pixels * 2;
 		uint32_t h_2 = xdev->hmd->views[i].display.h_pixels * 2;
 

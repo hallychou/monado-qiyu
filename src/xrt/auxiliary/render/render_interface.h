@@ -572,6 +572,20 @@ render_resources_init(struct render_resources *r,
                       struct xrt_device *xdev);
 
 /*!
+ * Create per-frame transient resources while borrowing immutable resources from
+ * @p base. The returned struct must be destroyed with
+ * @ref render_resources_fini_frame, not @ref render_resources_fini.
+ */
+bool
+render_resources_init_frame(struct render_resources *frame, const struct render_resources *base);
+
+/*!
+ * Destroy transient resources created by @ref render_resources_init_frame.
+ */
+void
+render_resources_fini_frame(struct render_resources *frame);
+
+/*!
  * Free all pools and static resources, does not free the struct itself.
  *
  * @public @memberof render_resources
@@ -732,7 +746,9 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
                             struct render_resources *r,
                             VkFormat format,
                             VkAttachmentLoadOp load_op,
-                            VkImageLayout final_layout);
+                            VkImageLayout initial_layout,
+                            VkImageLayout final_layout,
+                            bool flip_y);
 
 /*!
  * Frees all resources held by the render pass, does not free the struct itself.
@@ -1072,7 +1088,8 @@ void
 render_gfx_begin_view(struct render_gfx *render,
                       uint32_t view,
                       const struct render_viewport_data *viewport_data,
-                      const render_scissor_data_t *scissor_data);
+                      const render_scissor_data_t *scissor_data,
+                      bool flip_y);
 
 /*!
  * @pre successful @ref render_gfx_begin_view call without a matching call to this function

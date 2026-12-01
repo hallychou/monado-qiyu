@@ -18,6 +18,7 @@ import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Display;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.WindowManager;
@@ -45,6 +46,10 @@ public class MonadoView extends SurfaceView
     @GuardedBy("currentSurfaceHolderSync") @Nullable private SurfaceHolder currentSurfaceHolder = null;
 
     private SystemUiController systemUiController = null;
+
+    private static native void nativeSurfaceCreated(long nativePointer, Surface surface);
+
+    private static native void nativeSurfaceDestroyed(long nativePointer);
 
     public MonadoView(Context context) {
         super(context);
@@ -289,6 +294,11 @@ public class MonadoView extends SurfaceView
             currentSurfaceHolder = surfaceHolder;
             currentSurfaceHolderSync.notifyAll();
         }
+        if (nativeCounterpart != null) {
+            nativeCounterpart.withNativePointer(
+                    nativePointer ->
+                            nativeSurfaceCreated(nativePointer, surfaceHolder.getSurface()));
+        }
         Log.i(TAG, "surfaceCreated: Got a surface holder!");
     }
 
@@ -324,12 +334,14 @@ public class MonadoView extends SurfaceView
             }
         }
         if (lost) {
-            // ! @todo this function should notify native code that the surface is gone.
-            if (nativeCounterpart != null && !nativeCounterpart.blockUntilNativeDiscard(TAG)) {
-                Log.i(
-                        TAG,
-                        "Interrupted in surfaceDestroyed while waiting for native code to finish"
-                                + " up.");
+            if (nativeCounterpart != null) {
+                nativeCounterpart.withNativePointer(MonadoView::nativeSurfaceDestroyed);
+                if (!nativeCounterpart.blockUntilNativeDiscard(TAG)) {
+                    Log.i(
+                            TAG,
+                            "Interrupted in surfaceDestroyed while waiting for native code to"
+                                    + " finish up.");
+                }
             }
         }
     }

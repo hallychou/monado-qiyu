@@ -13,6 +13,7 @@
 
 #include "render/render_interface.h"
 #include "xrt/xrt_defines.h"
+#include "xrt/xrt_config_drivers.h"
 #include "xrt/xrt_frame.h"
 #include "xrt/xrt_compositor.h"
 #include "xrt/xrt_results.h"
@@ -155,6 +156,21 @@ struct comp_renderer
 	 * needed to render to that target and its views.
 	 */
 	struct render_gfx_target_resources *rtr_array;
+
+#ifdef XRT_BUILD_DRIVER_QIYU
+	struct render_gfx_target_resources qiyu_output_targets[QIYU_OUTPUT_SLOT_COUNT][QIYU_OUTPUT_EYE_COUNT];
+	VkImageView qiyu_output_views[QIYU_OUTPUT_SLOT_COUNT][QIYU_OUTPUT_EYE_COUNT];
+	struct render_gfx_render_pass qiyu_output_render_pass;
+	struct render_resources qiyu_frame_resources[QIYU_OUTPUT_SLOT_COUNT];
+	struct render_gfx qiyu_frame_renderings[QIYU_OUTPUT_SLOT_COUNT];
+	struct chl_frame_state qiyu_frame_states[QIYU_OUTPUT_SLOT_COUNT];
+	VkFence qiyu_frame_fences[QIYU_OUTPUT_SLOT_COUNT];
+	int64_t qiyu_frame_ids[QIYU_OUTPUT_SLOT_COUNT];
+	bool qiyu_frame_resources_initialized[QIYU_OUTPUT_SLOT_COUNT];
+	bool qiyu_frame_active[QIYU_OUTPUT_SLOT_COUNT];
+	bool qiyu_frame_scratch_active[QIYU_OUTPUT_SLOT_COUNT];
+	bool qiyu_frame_submitted[QIYU_OUTPUT_SLOT_COUNT];
+#endif
 
 	/*!
 	 * Array of fences equal in size to the number of comp_target images.
@@ -452,6 +468,98 @@ renderer_build_rendering_target_resources(struct comp_renderer *r,
 	    extent);                      //
 }
 
+#ifdef XRT_BUILD_DRIVER_QIYU
+static void
+renderer_destroy_qiyu_output_targets(struct comp_renderer *r)
+{
+	struct vk_bundle *vk = &r->c->base.vk;
+	for (uint32_t slot = 0; slot < QIYU_OUTPUT_SLOT_COUNT; ++slot) {
+		for (uint32_t eye = 0; eye < QIYU_OUTPUT_EYE_COUNT; ++eye) {
+			struct render_gfx_target_resources *target = &r->qiyu_output_targets[slot][eye];
+			if (target->framebuffer != VK_NULL_HANDLE) {
+				render_gfx_target_resources_fini(target);
+			}
+			if (r->qiyu_output_views[slot][eye] != VK_NULL_HANDLE) {
+				vk->vkDestroyImageView(vk->device, r->qiyu_output_views[slot][eye], NULL);
+				r->qiyu_output_views[slot][eye] = VK_NULL_HANDLE;
+			}
+		}
+		if (r->qiyu_output_render_pass.render_pass != VK_NULL_HANDLE) {
+			render_gfx_render_pass_fini(&r->qiyu_output_render_pass);
+		}
+	}
+}
+
+static bool
+renderer_ensure_qiyu_output_targets(struct comp_renderer *r)
+{
+	struct comp_compositor *c = r->c;
+	struct vk_bundle *vk = &c->base.vk;
+	VkPhysicalDeviceProperties device_properties = {0};
+	vk->vkGetPhysicalDeviceProperties(vk->physical_device, &device_properties);
+	if (VK_VERSION_MAJOR(device_properties.apiVersion) < 1 ||
+	    (VK_VERSION_MAJOR(device_properties.apiVersion) == 1 && VK_VERSION_MINOR(device_properties.apiVersion) < 1)) {
+		COMP_ERROR(c, "Qiyu output Y flip requires Vulkan 1.1 negative-height viewport support");
+		return false;
+	}
+	if (!qiyu_driver_output_enabled()) {
+		return false;
+	}
+	if (c->nr.view_count != QIYU_OUTPUT_EYE_COUNT) {
+		COMP_ERROR(c, "Qiyu direct rendering requires exactly two compositor views");
+		return false;
+	}
+	if (c->scratch.format != VK_FORMAT_R8G8B8A8_UNORM || !c->scratch.render_pass_initialized) {
+		COMP_ERROR(c, "Qiyu direct rendering requires an initialized UNORM scratch render pass");
+		return false;
+	}
+	if (r->qiyu_output_targets[0][0].framebuffer != VK_NULL_HANDLE) {
+		return true;
+	}
+	if (r->qiyu_output_render_pass.render_pass == VK_NULL_HANDLE &&
+	    !render_gfx_render_pass_init(&r->qiyu_output_render_pass, &c->nr, VK_FORMAT_R8G8B8A8_UNORM,
+	                                 VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+	                                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, true)) {
+		COMP_ERROR(c, "Could not create the Qiyu external-image render pass");
+		return false;
+	}
+
+	const VkExtent2D extent = c->scratch.extent;
+	const VkImageSubresourceRange range = {
+	    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+	    .baseMipLevel = 0,
+	    .levelCount = 1,
+	    .baseArrayLayer = 0,
+	    .layerCount = 1,
+	};
+	for (uint32_t slot = 0; slot < QIYU_OUTPUT_SLOT_COUNT; ++slot) {
+		for (uint32_t eye = 0; eye < QIYU_OUTPUT_EYE_COUNT; ++eye) {
+			VkImage image = qiyu_driver_get_output_image((int32_t)slot, eye);
+			if (image == VK_NULL_HANDLE) {
+				COMP_ERROR(c, "Qiyu output image %u:%u is unavailable", slot, eye);
+				renderer_destroy_qiyu_output_targets(r);
+				return false;
+			}
+			VkResult ret = vk_create_view(vk, image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, range,
+			                              &r->qiyu_output_views[slot][eye]);
+			if (ret != VK_SUCCESS) {
+				COMP_ERROR(c, "Could not create Qiyu output image view: %s", vk_str_result(ret));
+				renderer_destroy_qiyu_output_targets(r);
+				return false;
+			}
+			if (!render_gfx_target_resources_init(&r->qiyu_output_targets[slot][eye], &c->nr,
+			                                      &r->qiyu_output_render_pass, r->qiyu_output_views[slot][eye],
+			                                      extent)) {
+				COMP_ERROR(c, "Could not create Qiyu output framebuffer for slot %u eye %u", slot, eye);
+				renderer_destroy_qiyu_output_targets(r);
+				return false;
+			}
+		}
+	}
+	return true;
+}
+#endif
+
 /*!
  * @pre comp_target_has_images(r->c->target)
  * Update r->buffer_count before calling.
@@ -470,6 +578,11 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
 	struct vk_bundle *vk = &r->c->base.vk;
 
 	bool use_compute = r->settings->use_compute;
+#ifdef XRT_BUILD_DRIVER_QIYU
+	if (qiyu_driver_output_enabled()) {
+		use_compute = false;
+	}
+#endif
 	if (!use_compute) {
 		r->rtr_array = U_TYPED_ARRAY_CALLOC(struct render_gfx_target_resources, r->buffer_count);
 
@@ -478,7 +591,9 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
 		    &r->c->nr,                     // struct render_resources
 		    r->c->target->format,          //
 		    r->c->target->present_load_op, // load_op
-		    r->c->target->final_layout);   // final_layout
+		    VK_IMAGE_LAYOUT_UNDEFINED,     // load_op
+		    r->c->target->final_layout,    // final_layout
+		    false);                        // flip_y
 
 		for (uint32_t i = 0; i < r->buffer_count; ++i) {
 			renderer_build_rendering_target_resources(r, &r->rtr_array[i], i);
@@ -508,10 +623,137 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
 	}
 }
 
+#ifdef XRT_BUILD_DRIVER_QIYU
+static bool
+renderer_ensure_qiyu_frame_resources(struct comp_renderer *r, uint32_t slot)
+{
+	if (slot >= QIYU_OUTPUT_SLOT_COUNT) {
+		return false;
+	}
+	if (r->qiyu_frame_resources_initialized[slot]) {
+		return true;
+	}
+
+	struct vk_bundle *vk = &r->c->base.vk;
+	if (!render_resources_init_frame(&r->qiyu_frame_resources[slot], &r->c->nr)) {
+		COMP_ERROR(r->c, "Could not create Qiyu frame resources for slot %u", slot);
+		return false;
+	}
+
+	const VkFenceCreateInfo fence_info = {
+	    .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+	    .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+	};
+	VkResult ret = vk->vkCreateFence(vk->device, &fence_info, NULL, &r->qiyu_frame_fences[slot]);
+	if (ret != VK_SUCCESS) {
+		COMP_ERROR(r->c, "Could not create Qiyu frame fence for slot %u: %s", slot, vk_str_result(ret));
+		render_resources_fini_frame(&r->qiyu_frame_resources[slot]);
+		return false;
+	}
+
+	r->qiyu_frame_ids[slot] = -1;
+	r->qiyu_frame_resources_initialized[slot] = true;
+	return true;
+}
+
+static bool
+renderer_retire_qiyu_frame(struct comp_renderer *r, uint32_t slot)
+{
+	if (slot >= QIYU_OUTPUT_SLOT_COUNT || !r->qiyu_frame_resources_initialized[slot]) {
+		return false;
+	}
+	if (!r->qiyu_frame_active[slot]) {
+		return true;
+	}
+	if (r->qiyu_frame_submitted[slot]) {
+		struct vk_bundle *vk = &r->c->base.vk;
+		VkResult ret = vk->vkWaitForFences(vk->device, 1, &r->qiyu_frame_fences[slot], VK_TRUE, UINT64_MAX);
+		if (ret != VK_SUCCESS) {
+			COMP_ERROR(r->c, "Could not wait for Qiyu slot %u render fence: %s", slot, vk_str_result(ret));
+			return false;
+		}
+
+		uint64_t gpu_start_ns = 0;
+		uint64_t gpu_end_ns = 0;
+		if (render_resources_get_timestamps(&r->qiyu_frame_resources[slot], &gpu_start_ns, &gpu_end_ns)) {
+			comp_target_info_gpu(r->c->target, r->qiyu_frame_ids[slot], gpu_start_ns, gpu_end_ns,
+			                     os_monotonic_get_ns());
+		}
+	}
+
+	if (r->qiyu_frame_scratch_active[slot]) {
+		chl_frame_state_fini(&r->qiyu_frame_states[slot]);
+		r->qiyu_frame_scratch_active[slot] = false;
+	}
+	render_gfx_fini(&r->qiyu_frame_renderings[slot]);
+	r->qiyu_frame_ids[slot] = -1;
+	r->qiyu_frame_active[slot] = false;
+	r->qiyu_frame_submitted[slot] = false;
+	return true;
+}
+
+static void
+renderer_abandon_qiyu_frame(struct comp_renderer *r, uint32_t slot)
+{
+	if (slot >= QIYU_OUTPUT_SLOT_COUNT || !r->qiyu_frame_active[slot] || r->qiyu_frame_submitted[slot]) {
+		return;
+	}
+
+	if (r->qiyu_frame_scratch_active[slot]) {
+		chl_frame_state_fini(&r->qiyu_frame_states[slot]);
+		r->qiyu_frame_scratch_active[slot] = false;
+	}
+	render_gfx_fini(&r->qiyu_frame_renderings[slot]);
+	r->qiyu_frame_ids[slot] = -1;
+	r->qiyu_frame_active[slot] = false;
+}
+
+static bool
+renderer_retire_all_qiyu_frames(struct comp_renderer *r)
+{
+	for (uint32_t slot = 0; slot < QIYU_OUTPUT_SLOT_COUNT; ++slot) {
+		if (r->qiyu_frame_active[slot] && !renderer_retire_qiyu_frame(r, slot)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static void
+renderer_drain_qiyu_frames(struct comp_renderer *r)
+{
+	struct vk_bundle *vk = &r->c->base.vk;
+	for (uint32_t slot = 0; slot < QIYU_OUTPUT_SLOT_COUNT; ++slot) {
+		if (!r->qiyu_frame_resources_initialized[slot]) {
+			continue;
+		}
+		if (!renderer_retire_qiyu_frame(r, slot)) {
+			COMP_ERROR(r->c, "Forcing cleanup of Qiyu frame resources for slot %u", slot);
+			if (r->qiyu_frame_scratch_active[slot]) {
+				chl_frame_state_fini(&r->qiyu_frame_states[slot]);
+				r->qiyu_frame_scratch_active[slot] = false;
+			}
+			render_gfx_fini(&r->qiyu_frame_renderings[slot]);
+			r->qiyu_frame_active[slot] = false;
+			r->qiyu_frame_submitted[slot] = false;
+		}
+		vk->vkDestroyFence(vk->device, r->qiyu_frame_fences[slot], NULL);
+		r->qiyu_frame_fences[slot] = VK_NULL_HANDLE;
+		render_resources_fini_frame(&r->qiyu_frame_resources[slot]);
+		r->qiyu_frame_resources_initialized[slot] = false;
+	}
+}
+#endif
+
 static void
 renderer_close_renderings_and_fences(struct comp_renderer *r)
 {
 	struct vk_bundle *vk = &r->c->base.vk;
+#ifdef XRT_BUILD_DRIVER_QIYU
+	renderer_drain_qiyu_frames(r);
+	renderer_destroy_qiyu_output_targets(r);
+#endif
+
 	// Renderings
 	if (r->buffer_count > 0 && r->rtr_array != NULL) {
 		for (uint32_t i = 0; i < r->buffer_count; i++) {
@@ -582,7 +824,13 @@ renderer_ensure_images_and_renderings(struct comp_renderer *r, bool force_recrea
 	renderer_close_renderings_and_fences(r);
 
 	VkImageUsageFlags image_usage = 0;
-	if (r->settings->use_compute) {
+	bool use_compute = r->settings->use_compute;
+#ifdef XRT_BUILD_DRIVER_QIYU
+	if (qiyu_driver_output_enabled()) {
+		use_compute = false;
+	}
+#endif
+	if (use_compute) {
 		image_usage |= VK_IMAGE_USAGE_STORAGE_BIT;
 	} else {
 		image_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -648,7 +896,11 @@ renderer_init(struct comp_renderer *r, struct comp_compositor *c, VkExtent2D scr
 	    &c->nr,                     // struct render_resources
 	    c->nr.view_count,           // view_count
 	    scratch_extent,             // extent
+#ifdef XRT_BUILD_DRIVER_QIYU
+	    qiyu_driver_output_enabled() ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R8G8B8A8_SRGB); // format
+#else
 	    VK_FORMAT_R8G8B8A8_SRGB);   // format
+#endif
 	if (!bret) {
 		COMP_ERROR(c, "chl_scratch_ensure: false");
 		assert(bret && "Whelp, can't return a error. But should never really fail.");
@@ -782,6 +1034,40 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 
 	return ret;
 }
+
+#ifdef XRT_BUILD_DRIVER_QIYU
+static XRT_CHECK_RESULT VkResult
+renderer_submit_qiyu_queue(struct comp_renderer *r, VkCommandBuffer cmd, uint32_t slot)
+{
+	COMP_TRACE_MARKER();
+
+	if (slot >= QIYU_OUTPUT_SLOT_COUNT || !r->qiyu_frame_active[slot]) {
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+
+	struct vk_bundle *vk = &r->c->base.vk;
+	const int64_t frame_id = r->c->frame.rendering.id;
+	assert(frame_id >= 0);
+
+	VkResult ret = vk->vkResetFences(vk->device, 1, &r->qiyu_frame_fences[slot]);
+	VK_CHK_AND_RET(ret, "vkResetFences for Qiyu frame");
+
+	const VkSubmitInfo submit_info = {
+	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	    .commandBufferCount = 1,
+	    .pCommandBuffers = &cmd,
+	};
+
+	comp_target_mark_submit_begin(r->c->target, frame_id, os_monotonic_get_ns());
+	ret = vk_cmd_submit_locked(vk, vk->main_queue, 1, &submit_info, r->qiyu_frame_fences[slot]);
+	comp_target_mark_submit_end(r->c->target, frame_id, os_monotonic_get_ns());
+	VK_CHK_AND_RET(ret, "vk_cmd_submit_locked for Qiyu frame");
+
+	r->qiyu_frame_ids[slot] = frame_id;
+	r->qiyu_frame_submitted[slot] = true;
+	return VK_SUCCESS;
+}
+#endif
 
 static void
 renderer_acquire_swapchain_image(struct comp_renderer *r)
@@ -922,6 +1208,8 @@ renderer_fini(struct comp_renderer *r)
 {
 	struct vk_bundle *vk = &r->c->base.vk;
 
+	renderer_wait_queue_idle(r);
+
 	// Command buffers
 	renderer_close_renderings_and_fences(r);
 
@@ -960,7 +1248,8 @@ dispatch_graphics(struct comp_renderer *r,
 	uint32_t layer_count = c->base.layer_accum.layer_count;
 
 	// Resources for the distortion render target.
-	struct render_gfx_target_resources *rtr = &r->rtr_array[r->acquired_buffer];
+	struct render_gfx_target_resources *rtr =
+	    *qiyu_slot >= 0 ? NULL : &r->rtr_array[r->acquired_buffer];
 
 	// Viewport information.
 	struct render_viewport_data viewport_datas[XRT_MAX_VIEWS];
@@ -984,6 +1273,69 @@ dispatch_graphics(struct comp_renderer *r,
 	    eye_poses,                 //
 	    render->r->view_count);    //
 
+#ifdef XRT_BUILD_DRIVER_QIYU
+	if (*qiyu_slot >= 0) {
+		if (!renderer_ensure_qiyu_output_targets(r)) {
+			COMP_ERROR(c, "Could not prepare direct Qiyu render targets");
+			qiyu_driver_cancel_output_slot(*qiyu_slot);
+			*qiyu_slot = -1;
+			return VK_ERROR_INITIALIZATION_FAILED;
+		} else {
+			chl_frame_state_gfx_set_views( //
+			    frame_state,               //
+			    world_poses_scanout_begin, //
+			    world_poses_scanout_end,   //
+			    eye_poses,                 //
+			    fovs,                      //
+			    layer_count);              //
+
+			for (uint32_t eye = 0; eye < render->r->view_count; ++eye) {
+				struct comp_render_view_data *view = &frame_state->data.views[eye];
+				view->squash.image = qiyu_driver_get_output_image(*qiyu_slot, eye);
+				view->squash.gfx.rtr = &r->qiyu_output_targets[*qiyu_slot][eye];
+				view->squash.viewport_data = (struct render_viewport_data){
+				    .x = 0,
+				    .y = 0,
+				    .w = c->scratch.extent.width,
+				    .h = c->scratch.extent.height,
+				};
+			}
+
+			if (!render_gfx_begin(render)) {
+				COMP_ERROR(c, "Could not begin direct Qiyu rendering");
+				qiyu_driver_cancel_output_slot(*qiyu_slot);
+				*qiyu_slot = -1;
+				return VK_ERROR_INITIALIZATION_FAILED;
+			}
+			if (!qiyu_driver_prepare_output_slot(*qiyu_slot, render->r->cmd)) {
+				COMP_ERROR(c, "Could not acquire the Qiyu output images from the foreign queue family");
+				render_gfx_end(render);
+				qiyu_driver_cancel_output_slot(*qiyu_slot);
+				*qiyu_slot = -1;
+				return VK_ERROR_INITIALIZATION_FAILED;
+			}
+			comp_render_gfx_layers(render, layers, layer_count, &frame_state->data,
+			                       false, // Keep source sampling aligned with ATW coordinates.
+			                       true,  // Flip only the final Qiyu output image.
+			                       VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_FOREIGN_EXT);
+			if (!render_gfx_end(render)) {
+				COMP_ERROR(c, "Could not finish direct Qiyu rendering");
+				qiyu_driver_cancel_output_slot(*qiyu_slot);
+				*qiyu_slot = -1;
+				return VK_ERROR_INITIALIZATION_FAILED;
+			}
+
+			ret = renderer_submit_qiyu_queue(r, render->r->cmd, (uint32_t)*qiyu_slot);
+			VK_CHK_AND_RET(ret, "renderer_submit_qiyu_queue");
+			if (!qiyu_driver_submit_output_slot(*qiyu_slot, c->frame.rendering.id)) {
+				COMP_ERROR(c, "Failed to export or queue a direct Qiyu output frame");
+			}
+			*qiyu_slot = -1;
+			return ret;
+		}
+	}
+#endif
+
 	// Does everything.
 	chl_frame_state_gfx_default_pipeline( //
 	    frame_state,                      //
@@ -998,38 +1350,11 @@ dispatch_graphics(struct comp_renderer *r,
 	    viewport_datas,                   //
 	    vertex_rots);                     //
 
-#ifdef XRT_BUILD_DRIVER_QIYU
-	if (*qiyu_slot >= 0 && layer_count > 0) {
-		struct comp_scratch_single_images *left = &c->scratch.views[0].cssi;
-		struct comp_scratch_single_images *right = &c->scratch.views[1].cssi;
-		const uint32_t left_index = frame_state->scratch_state.views[0].index;
-		const uint32_t right_index = frame_state->scratch_state.views[1].index;
-		const VkExtent2D extent = {left->info.width, left->info.height};
-		if (left->info.width != right->info.width || left->info.height != right->info.height ||
-		    !qiyu_driver_record_output_copy(*qiyu_slot, render->r->cmd,
-		                                    comp_scratch_single_images_get_image(left, left_index),
-		                                    comp_scratch_single_images_get_image(right, right_index), extent,
-		                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)) {
-			COMP_ERROR(c, "Failed to record Vulkan copies to the Qiyu output ring");
-			qiyu_driver_cancel_output_slot(*qiyu_slot);
-			*qiyu_slot = -1;
-		}
-	} else if (*qiyu_slot >= 0) {
-		qiyu_driver_cancel_output_slot(*qiyu_slot);
-		*qiyu_slot = -1;
-	}
-#endif
-
 	// Everything is ready, submit to the queue.
 	ret = renderer_submit_queue(r, render->r->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 	VK_CHK_AND_RET(ret, "renderer_submit_queue");
 #ifdef XRT_BUILD_DRIVER_QIYU
-	if (*qiyu_slot >= 0 && layer_count > 0) {
-		if (!qiyu_driver_submit_output_slot(*qiyu_slot, c->frame.rendering.id)) {
-			COMP_ERROR(c, "Failed to export or queue a Qiyu output frame");
-		}
-		*qiyu_slot = -1;
-	} else if (*qiyu_slot >= 0) {
+	if (*qiyu_slot >= 0) {
 		qiyu_driver_cancel_output_slot(*qiyu_slot);
 		*qiyu_slot = -1;
 	}
@@ -1103,33 +1428,12 @@ dispatch_compute(struct comp_renderer *r,
 	    target_final_layout,             //
 	    target_viewport_datas);          //
 
-#ifdef XRT_BUILD_DRIVER_QIYU
-	if (*qiyu_slot >= 0) {
-		struct comp_scratch_single_images *left = &c->scratch.views[0].cssi;
-		struct comp_scratch_single_images *right = &c->scratch.views[1].cssi;
-		const uint32_t left_index = frame_state->scratch_state.views[0].index;
-		const uint32_t right_index = frame_state->scratch_state.views[1].index;
-		const VkExtent2D extent = {left->info.width, left->info.height};
-		if (left->info.width != right->info.width || left->info.height != right->info.height ||
-		    !qiyu_driver_record_output_copy(*qiyu_slot, render->r->cmd,
-		                                    comp_scratch_single_images_get_image(left, left_index),
-		                                    comp_scratch_single_images_get_image(right, right_index), extent,
-		                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) {
-			COMP_ERROR(c, "Failed to record Vulkan copies to the Qiyu output ring");
-			qiyu_driver_cancel_output_slot(*qiyu_slot);
-			*qiyu_slot = -1;
-		}
-	}
-#endif
-
 	// Everything is ready, submit to the queue.
 	ret = renderer_submit_queue(r, render->r->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	VK_CHK_AND_RET(ret, "renderer_submit_queue");
 #ifdef XRT_BUILD_DRIVER_QIYU
 	if (*qiyu_slot >= 0) {
-		if (!qiyu_driver_submit_output_slot(*qiyu_slot, c->frame.rendering.id)) {
-			COMP_ERROR(c, "Failed to export or queue a Qiyu output frame");
-		}
+		qiyu_driver_cancel_output_slot(*qiyu_slot);
 		*qiyu_slot = -1;
 	}
 #endif
@@ -1178,7 +1482,41 @@ comp_renderer_draw(struct comp_renderer *r)
 
 	comp_target_update_timings(ct);
 
-	if (r->acquired_buffer < 0) {
+	int32_t qiyu_slot = -1;
+	bool qiyu_output_enabled = false;
+	bool qiyu_direct_frame = false;
+#ifdef XRT_BUILD_DRIVER_QIYU
+	int32_t qiyu_frame_slot = -1;
+	qiyu_output_enabled = qiyu_driver_output_enabled();
+	qiyu_direct_frame = qiyu_output_enabled && r->acquired_buffer < 0;
+	if (qiyu_direct_frame) {
+		qiyu_slot = qiyu_driver_acquire_output_slot();
+		if (qiyu_slot < 0) {
+			comp_target_mark_submit_begin(ct, c->frame.rendering.id, os_monotonic_get_ns());
+			comp_target_mark_submit_end(ct, c->frame.rendering.id, os_monotonic_get_ns());
+			comp_frame_clear_locked(&c->frame.rendering);
+			return XRT_SUCCESS;
+		}
+		qiyu_frame_slot = qiyu_slot;
+		if (!renderer_ensure_qiyu_frame_resources(r, (uint32_t)qiyu_slot) ||
+		    !renderer_retire_qiyu_frame(r, (uint32_t)qiyu_slot)) {
+			COMP_ERROR(c, "Could not safely recycle Qiyu output slot %d", qiyu_slot);
+			qiyu_driver_cancel_output_slot(qiyu_slot);
+			comp_target_mark_submit_begin(ct, c->frame.rendering.id, os_monotonic_get_ns());
+			comp_target_mark_submit_end(ct, c->frame.rendering.id, os_monotonic_get_ns());
+			comp_frame_clear_locked(&c->frame.rendering);
+			return XRT_ERROR_VULKAN;
+		}
+	} else if (!renderer_retire_all_qiyu_frames(r)) {
+		COMP_ERROR(c, "Could not retire all in-flight Qiyu frame resources");
+		comp_target_mark_submit_begin(ct, c->frame.rendering.id, os_monotonic_get_ns());
+		comp_target_mark_submit_end(ct, c->frame.rendering.id, os_monotonic_get_ns());
+		comp_frame_clear_locked(&c->frame.rendering);
+		return XRT_ERROR_VULKAN;
+	}
+#endif
+
+	if (!qiyu_direct_frame && r->acquired_buffer < 0) {
 		// Ensures that renderings are created.
 		renderer_acquire_swapchain_image(r);
 	}
@@ -1191,7 +1529,7 @@ comp_renderer_draw(struct comp_renderer *r)
 
 	bool fast_path = c->base.frame_params.one_projection_layer_fast_path;
 #ifdef XRT_BUILD_DRIVER_QIYU
-	if (qiyu_driver_output_enabled()) {
+	if (qiyu_output_enabled) {
 		fast_path = false;
 	}
 #endif
@@ -1201,45 +1539,76 @@ comp_renderer_draw(struct comp_renderer *r)
 	assert(!fast_path || c->base.layer_accum.layer_count >= 1);
 
 	// For scratch image debugging.
-	struct chl_frame_state frame_state;
-	chl_frame_state_init( //
-	    &frame_state,     //
-	    &c->nr,           //
-	    view_count,       //
-	    do_timewarp,      //
-	    fast_path,        //
-	    &c->scratch);     //
+	struct chl_frame_state local_frame_state = {0};
+	struct chl_frame_state *frame_state = &local_frame_state;
+	struct render_gfx local_render_g = {0};
+	struct render_gfx *render_g = &local_render_g;
+#ifdef XRT_BUILD_DRIVER_QIYU
+	if (qiyu_direct_frame) {
+		frame_state = &r->qiyu_frame_states[qiyu_slot];
+		render_g = &r->qiyu_frame_renderings[qiyu_slot];
+		render_gfx_init(render_g, &r->qiyu_frame_resources[qiyu_slot]);
+		chl_frame_state_init(frame_state, &c->nr, view_count, do_timewarp, fast_path, &c->scratch);
+		r->qiyu_frame_active[qiyu_slot] = true;
+		r->qiyu_frame_scratch_active[qiyu_slot] = true;
+	}
+#endif
+	if (!qiyu_direct_frame) {
+		chl_frame_state_init(frame_state, &c->nr, view_count, do_timewarp, fast_path, &c->scratch);
+	}
 
 	bool use_compute = r->settings->use_compute;
-	struct render_gfx render_g = {0};
+#ifdef XRT_BUILD_DRIVER_QIYU
+	if (qiyu_direct_frame) {
+		use_compute = false;
+	}
+#endif
 	struct render_compute render_c = {0};
 
 	VkResult res = VK_SUCCESS;
-	int32_t qiyu_slot = -1;
-#ifdef XRT_BUILD_DRIVER_QIYU
-	if (qiyu_driver_output_enabled()) {
-		qiyu_slot = qiyu_driver_acquire_output_slot();
-	}
-#endif
 	if (use_compute) {
 		render_compute_init(&render_c, &c->nr);
-		res = dispatch_compute(r, &render_c, &frame_state, fov_source, &qiyu_slot);
+		res = dispatch_compute(r, &render_c, frame_state, fov_source, &qiyu_slot);
 	} else {
-		render_gfx_init(&render_g, &c->nr);
-		res = dispatch_graphics(r, &render_g, &frame_state, fov_source, &qiyu_slot);
+		if (!qiyu_direct_frame) {
+			render_gfx_init(render_g, &c->nr);
+		}
+		res = dispatch_graphics(r, render_g, frame_state, fov_source, &qiyu_slot);
 	}
 	if (res != VK_SUCCESS) {
 #ifdef XRT_BUILD_DRIVER_QIYU
-		qiyu_driver_cancel_output_slot(qiyu_slot);
+		if (qiyu_direct_frame) {
+			qiyu_driver_cancel_output_slot(qiyu_frame_slot);
+			renderer_abandon_qiyu_frame(r, (uint32_t)qiyu_frame_slot);
+		} else
 #endif
+		{
+			chl_frame_state_fini(frame_state);
+			if (use_compute) {
+				render_compute_fini(&render_c);
+			} else if (render_g->r != NULL) {
+				render_gfx_fini(render_g);
+			}
+		}
+		comp_frame_clear_locked(&c->frame.rendering);
 		return XRT_ERROR_VULKAN;
 	}
 
+#ifdef XRT_BUILD_DRIVER_QIYU
+	if (qiyu_direct_frame) {
+		for (uint32_t view = 0; view < view_count; ++view) {
+			frame_state->scratch_state.views[view].used = false;
+		}
+		chl_frame_state_fini(frame_state);
+		r->qiyu_frame_scratch_active[qiyu_frame_slot] = false;
+	}
+#endif
+
 #ifdef XRT_FEATURE_WINDOW_PEEK
-	if (c->peek) {
+	if (c->peek && !qiyu_direct_frame) {
 		switch (comp_window_peek_get_eye(c->peek)) {
 		case COMP_WINDOW_PEEK_EYE_LEFT: {
-			uint32_t scratch_index = frame_state.scratch_state.views[0].index;
+			uint32_t scratch_index = frame_state->scratch_state.views[0].index;
 			struct comp_scratch_single_images *view = &c->scratch.views[0].cssi;
 
 			comp_window_peek_blit(                 //
@@ -1249,7 +1618,7 @@ comp_renderer_draw(struct comp_renderer *r)
 			    view->info.height);                //
 		} break;
 		case COMP_WINDOW_PEEK_EYE_RIGHT: {
-			uint32_t scratch_index = frame_state.scratch_state.views[1].index;
+			uint32_t scratch_index = frame_state->scratch_state.views[1].index;
 			struct comp_scratch_single_images *view = &c->scratch.views[1].cssi;
 
 			comp_window_peek_blit(                 //
@@ -1267,8 +1636,11 @@ comp_renderer_draw(struct comp_renderer *r)
 	}
 #endif
 
-	bool present_success = renderer_present_swapchain_image(r, c->frame.rendering.desired_present_time_ns,
-	                                                        c->frame.rendering.present_slop_ns);
+	bool present_success = false;
+	if (!qiyu_direct_frame) {
+		present_success = renderer_present_swapchain_image(r, c->frame.rendering.desired_present_time_ns,
+		                                                   c->frame.rendering.present_slop_ns);
+	}
 
 	// Save for timestamps below.
 	uint64_t frame_id = c->frame.rendering.id;
@@ -1280,9 +1652,10 @@ comp_renderer_draw(struct comp_renderer *r)
 
 	xrt_result_t xret = XRT_SUCCESS;
 	comp_mirror_fixup_ui_state(&r->mirror_to_debug_gui, c);
-	if (comp_mirror_is_ready_and_active(&r->mirror_to_debug_gui, c, predicted_display_time_ns)) {
+	if (!qiyu_direct_frame &&
+	    comp_mirror_is_ready_and_active(&r->mirror_to_debug_gui, c, predicted_display_time_ns)) {
 
-		uint32_t scratch_index = frame_state.scratch_state.views[0].index;
+		uint32_t scratch_index = frame_state->scratch_state.views[0].index;
 		struct comp_scratch_single_images *view = &c->scratch.views[0].cssi;
 		struct render_scratch_color_image *rsci = &view->images[scratch_index];
 		VkExtent2D extent = {view->info.width, view->info.width};
@@ -1312,16 +1685,20 @@ comp_renderer_draw(struct comp_renderer *r)
 	 *
 	 * This is done after a swap so isn't time critical.
 	 */
-	renderer_wait_queue_idle(r);
+	if (!qiyu_direct_frame) {
+		renderer_wait_queue_idle(r);
+	}
 
 	/*
 	 * Free any resources and finalize the scratch images,
 	 * which sends them send to debug UI if it is active.
 	 */
-	chl_frame_state_fini(&frame_state);
+	if (!qiyu_direct_frame) {
+		chl_frame_state_fini(frame_state);
+	}
 
 	// Check timestamps.
-	if (xret == XRT_SUCCESS) {
+	if (xret == XRT_SUCCESS && !qiyu_direct_frame) {
 		/*
 		 * Get timestamps of GPU work (if available).
 		 */
@@ -1341,10 +1718,12 @@ comp_renderer_draw(struct comp_renderer *r)
 	if (use_compute) {
 		render_compute_fini(&render_c);
 	} else {
-		render_gfx_fini(&render_g);
+		if (!qiyu_direct_frame) {
+			render_gfx_fini(render_g);
+		}
 	}
 
-	if (present_success) {
+	if (present_success && !qiyu_output_enabled) {
 		renderer_wait_for_present(r, desired_present_time_ns);
 	}
 

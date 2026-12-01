@@ -197,7 +197,9 @@ cmd_barrier_view_squash_images(struct vk_bundle *vk,
                                VkImageLayout transition_from,
                                VkImageLayout transition_to,
                                VkPipelineStageFlags src_stage_mask,
-                               VkPipelineStageFlags dst_stage_mask)
+                               VkPipelineStageFlags dst_stage_mask,
+                               uint32_t src_queue_family_index,
+                               uint32_t dst_queue_family_index)
 {
 	VkImageSubresourceRange first_color_level_subresource_range = {
 	    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -226,17 +228,19 @@ cmd_barrier_view_squash_images(struct vk_bundle *vk,
 			continue;
 		}
 
-		vk_cmd_image_barrier_locked(              //
-		    vk,                                   // vk_bundle
-		    cmd,                                  // cmd_buffer
-		    image,                                // image
-		    src_access_mask,                      // src_access_mask
-		    dst_access_mask,                      // dst_access_mask
-		    transition_from,                      // old_image_layout
-		    transition_to,                        // new_image_layout
-		    src_stage_mask,                       // src_stage_mask
-		    dst_stage_mask,                       // dst_stage_mask
-		    first_color_level_subresource_range); // subresource_range
+		const VkImageMemoryBarrier barrier = {
+		    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		    .srcAccessMask = src_access_mask,
+		    .dstAccessMask = dst_access_mask,
+		    .oldLayout = transition_from,
+		    .newLayout = transition_to,
+		    .srcQueueFamilyIndex = src_queue_family_index,
+		    .dstQueueFamilyIndex = dst_queue_family_index,
+		    .image = image,
+		    .subresourceRange = first_color_level_subresource_range,
+		};
+
+		vk->vkCmdPipelineBarrier(cmd, src_stage_mask, dst_stage_mask, 0, 0, NULL, 0, NULL, 1, &barrier);
 	}
 }
 

@@ -5,7 +5,10 @@
 
 #include <android/log.h>
 
+#include <chrono>
+#include <algorithm>
 #include <dlfcn.h>
+#include <stdint.h>
 #include <string.h>
 #include <vector>
 
@@ -228,10 +231,14 @@ native_get_controller_data(JNIEnv *env, jclass, jfloatArray values, jintArray st
 jboolean
 native_start_vr(JNIEnv *, jclass, jlong window)
 {
+	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_StartVR enter: window_valid=%d", window != 0);
 	if (window == 0) {
+		__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_StartVR return: false");
 		return JNI_FALSE;
 	}
-	return g_api.start_vr(reinterpret_cast<ANativeWindow *>(window), PL_Medium, PL_Medium) ? JNI_TRUE : JNI_FALSE;
+	const bool started = g_api.start_vr(reinterpret_cast<ANativeWindow *>(window), PL_Medium, PL_Medium);
+	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_StartVR return: %s", started ? "true" : "false");
+	return started ? JNI_TRUE : JNI_FALSE;
 }
 
 jboolean
@@ -265,12 +272,12 @@ native_submit_frame(JNIEnv *env,
 	frame.headPoseState.poseFetchTimeNs = static_cast<uint64_t>(metadata_values[2]);
 	frame.headPoseState.expectedDisplayTimeNs = static_cast<uint64_t>(metadata_values[3]);
 
-	const float left_positions[] = {-1.0f, -1.0f, 0.0f, 1.0f};
-	const float right_positions[] = {1.0f, -1.0f, 0.0f, 1.0f};
+	const float lower_left_positions[] = {-1.0f, -1.0f, 0.0f, 1.0f};
+	const float lower_right_positions[] = {1.0f, -1.0f, 0.0f, 1.0f};
 	const float upper_left_positions[] = {-1.0f, 1.0f, 0.0f, 1.0f};
 	const float upper_right_positions[] = {1.0f, 1.0f, 0.0f, 1.0f};
-	const float lower_uvs[] = {0.0f, 1.0f, 1.0f, 1.0f};
-	const float upper_uvs[] = {0.0f, 0.0f, 1.0f, 0.0f};
+	const float lower_uvs[] = {0.0f, 0.0f, 1.0f, 0.0f};
+	const float upper_uvs[] = {0.0f, 1.0f, 1.0f, 1.0f};
 	const float identity[] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
 	                          0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
 	const jint textures[] = {left_texture, right_texture};
@@ -280,8 +287,8 @@ native_submit_frame(JNIEnv *env,
 		layer.imageHandle = textures[i];
 		layer.imageType = TT_Texture;
 		layer.eyeMask = eyes[i];
-		memcpy(layer.imageCoords.LowerLeftPos, left_positions, sizeof(left_positions));
-		memcpy(layer.imageCoords.LowerRightPos, right_positions, sizeof(right_positions));
+		memcpy(layer.imageCoords.LowerLeftPos, lower_left_positions, sizeof(lower_left_positions));
+		memcpy(layer.imageCoords.LowerRightPos, lower_right_positions, sizeof(lower_right_positions));
 		memcpy(layer.imageCoords.UpperLeftPos, upper_left_positions, sizeof(upper_left_positions));
 		memcpy(layer.imageCoords.UpperRightPos, upper_right_positions, sizeof(upper_right_positions));
 		memcpy(layer.imageCoords.LowerUVs, lower_uvs, sizeof(lower_uvs));
@@ -289,24 +296,72 @@ native_submit_frame(JNIEnv *env,
 		memcpy(layer.imageCoords.TransformMatrix, identity, sizeof(identity));
 	}
 
+	using Clock = std::chrono::steady_clock;
+	static Clock::time_point timing_window_start = Clock::now();
+	static uint64_t update_total_ns = 0;
+	static uint64_t submit_total_ns = 0;
+	static uint64_t update_max_ns = 0;
+	static uint64_t submit_max_ns = 0;
+	static uint32_t timing_frame_count = 0;
+
+	const auto update_start = Clock::now();
 	g_api.update(delta_time);
-	return g_api.submit_frame(frame) ? JNI_TRUE : JNI_FALSE;
+	const uint64_t update_ns =
+	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - update_start).count());
+	const auto submit_start = Clock::now();
+	const bool submitted = g_api.submit_frame(frame);
+	const uint64_t submit_ns =
+	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - submit_start).count());
+	update_total_ns += update_ns;
+	submit_total_ns += submit_ns;
+	update_max_ns = std::max(update_max_ns, update_ns);
+	submit_max_ns = std::max(submit_max_ns, submit_ns);
+	++timing_frame_count;
+	if (Clock::now() - timing_window_start >= std::chrono::seconds(1)) {
+		const double frame_count = static_cast<double>(timing_frame_count);
+		__android_log_print(ANDROID_LOG_WARN, "QiyuBridge",
+		                    "Qiyu API timing: frames=%u update_avg/max_ms=%.2f/%.2f submit_avg/max_ms=%.2f/%.2f",
+		                    timing_frame_count, update_total_ns / frame_count / 1000000.0,
+		                    update_max_ns / 1000000.0, submit_total_ns / frame_count / 1000000.0,
+		                    submit_max_ns / 1000000.0);
+		timing_window_start = Clock::now();
+		update_total_ns = 0;
+		submit_total_ns = 0;
+		update_max_ns = 0;
+		submit_max_ns = 0;
+		timing_frame_count = 0;
+	}
+	if (!submitted) {
+		static bool logged_failure = false;
+		if (!logged_failure) {
+			__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge",
+			                    "qiyu_SubmitFrame rejected the frame: textures=%d/%d poseStatus=%d",
+			                    left_texture, right_texture, frame.headPoseState.poseStatus);
+			logged_failure = true;
+		}
+	}
+	return submitted ? JNI_TRUE : JNI_FALSE;
 }
 
 jboolean
 native_end_vr(JNIEnv *, jclass)
 {
-	return g_api.end_vr() ? JNI_TRUE : JNI_FALSE;
+	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_EndVR enter");
+	const bool ended = g_api.end_vr();
+	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_EndVR return: %s", ended ? "true" : "false");
+	return ended ? JNI_TRUE : JNI_FALSE;
 }
 
 jboolean
 native_release(JNIEnv *env, jclass)
 {
+	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_Release enter");
 	const bool released = g_api.release();
 	if (released && g_activity != nullptr) {
 		env->DeleteGlobalRef(g_activity);
 		g_activity = nullptr;
 	}
+	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_Release return: %s", released ? "true" : "false");
 	return released ? JNI_TRUE : JNI_FALSE;
 }
 

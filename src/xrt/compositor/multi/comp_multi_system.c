@@ -537,6 +537,7 @@ multi_main_loop(struct multi_system_compositor *msc)
 	// For wait frame.
 	struct os_precise_sleeper sleeper = {0};
 	os_precise_sleeper_init(&sleeper);
+	uint64_t last_predict_error_log_ns = 0;
 
 	// Protect the thread state and the sessions state.
 	os_thread_helper_lock(&msc->oth);
@@ -564,13 +565,23 @@ multi_main_loop(struct multi_system_compositor *msc)
 		int64_t predicted_display_period_ns = 0;
 
 		// Get the information for the next frame.
-		xrt_comp_predict_frame(            //
+		xrt_result_t predict_result = xrt_comp_predict_frame( //
 		    xc,                            //
 		    &frame_id,                     //
 		    &wake_up_time_ns,              //
 		    &predicted_gpu_time_ns,        //
 		    &predicted_display_time_ns,    //
 		    &predicted_display_period_ns); //
+		if (predict_result != XRT_SUCCESS) {
+			const uint64_t now_ns = os_monotonic_get_ns();
+			if (now_ns - last_predict_error_log_ns >= 1000000000) {
+				U_LOG_E("Native compositor failed to predict a frame: %d", predict_result);
+				last_predict_error_log_ns = now_ns;
+			}
+			u_wait_until(&sleeper, now_ns + 1000000);
+			os_thread_helper_lock(&msc->oth);
+			continue;
+		}
 
 		// Do this as soon as we have the new display time.
 		broadcast_timings_to_clients(msc, predicted_display_time_ns);

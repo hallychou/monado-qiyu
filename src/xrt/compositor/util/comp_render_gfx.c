@@ -244,6 +244,7 @@ do_cylinder_layer(struct render_gfx *render,
                   uint32_t view_index,
                   VkSampler clamp_to_edge,
                   VkSampler clamp_to_border_black,
+                  bool invert_y,
                   struct gfx_layer_view_state *state)
 {
 	const struct xrt_layer_data *layer_data = &layer->data;
@@ -265,7 +266,7 @@ do_cylinder_layer(struct render_gfx *render,
 	set_post_transform_rect(   //
 	    layer_data,            // data
 	    &c->sub.norm_rect,     // src_norm_rect
-	    false,                 // invert_flip
+	    invert_y,              // invert_flip
 	    &data.post_transform); // out_norm_rect
 
 	// Shared scale for all paths.
@@ -312,6 +313,7 @@ do_equirect2_layer(struct render_gfx *render,
                    uint32_t view_index,
                    VkSampler clamp_to_edge,
                    VkSampler clamp_to_border_black,
+                   bool invert_y,
                    struct gfx_layer_view_state *state)
 {
 	const struct xrt_layer_data *layer_data = &layer->data;
@@ -333,7 +335,7 @@ do_equirect2_layer(struct render_gfx *render,
 	set_post_transform_rect(   //
 	    layer_data,            // data
 	    &eq2->sub.norm_rect,   // src_norm_rect
-	    false,                 // invert_flip
+	    invert_y,              // invert_flip
 	    &data.post_transform); // out_norm_rect
 
 	struct xrt_vec3 scale = {1.f, 1.f, 1.f};
@@ -380,6 +382,8 @@ do_projection_layer(struct render_gfx *render,
                     uint32_t view_index,
                     VkSampler clamp_to_edge,
                     VkSampler clamp_to_border_black,
+                    bool invert_y,
+                    bool clamp_projection_to_edge,
                     struct gfx_layer_view_state *state)
 {
 	const struct xrt_layer_data *layer_data = &layer->data;
@@ -399,7 +403,7 @@ do_projection_layer(struct render_gfx *render,
 	struct vk_bundle *vk = render->r->vk;
 	VkResult ret;
 	// Color
-	VkSampler src_sampler = clamp_to_border_black;
+	VkSampler src_sampler = clamp_projection_to_edge ? clamp_to_edge : clamp_to_border_black;
 	VkImageView src_image_view = get_image_view(image, layer_data->flags, array_index);
 
 	// Fully initialised below.
@@ -409,7 +413,7 @@ do_projection_layer(struct render_gfx *render,
 	set_post_transform_rect(   //
 	    layer_data,            // data
 	    &vd->sub.norm_rect,    // src_norm_rect
-	    false,                 // invert_flip
+	    invert_y,              // invert_flip
 	    &data.post_transform); // out_norm_rect
 
 	// Used to go from UV to tangent space.
@@ -446,6 +450,7 @@ do_quad_layer(struct render_gfx *render,
               uint32_t view_index,
               VkSampler clamp_to_edge,
               VkSampler clamp_to_border_black,
+              bool invert_y,
               struct gfx_layer_view_state *state)
 {
 	const struct xrt_layer_data *layer_data = &layer->data;
@@ -467,7 +472,7 @@ do_quad_layer(struct render_gfx *render,
 	set_post_transform_rect(   //
 	    layer_data,            // data
 	    &q->sub.norm_rect,     // src_norm_rect
-	    false,                 // invert_flip
+	    invert_y,              // invert_flip
 	    &data.post_transform); // out_norm_rect
 
 	// Create MVP matrix, full 6dof mvp needed.
@@ -583,7 +588,8 @@ crg_distortion_common(struct render_gfx *render,
 		    render,            //
 		    i,                 // view_index
 		    viewport_data,     //
-		    scissor_data);     //
+		    scissor_data,      //
+		    false);            //
 
 		render_gfx_mesh_draw(      //
 		    render,                //
@@ -695,7 +701,10 @@ comp_render_gfx_layers(struct render_gfx *render,
                        const struct comp_layer *layers,
                        uint32_t layer_count,
                        const struct comp_render_dispatch_data *d,
-                       VkImageLayout transition_to)
+                       bool invert_source_y,
+                       bool flip_output_y,
+                       VkImageLayout transition_to,
+                       uint32_t release_queue_family_index)
 {
 	COMP_TRACE_MARKER();
 
@@ -755,6 +764,7 @@ comp_render_gfx_layers(struct render_gfx *render,
 
 	VkSampler clamp_to_edge = render->r->samplers.clamp_to_edge;
 	VkSampler clamp_to_border_black = render->r->samplers.clamp_to_border_black;
+	const bool clamp_projection_to_edge = release_queue_family_index != VK_QUEUE_FAMILY_IGNORED;
 
 	for (uint32_t view = 0; view < d->squash_view_count; view++) {
 
@@ -775,6 +785,7 @@ comp_render_gfx_layers(struct render_gfx *render,
 				    view,                  // view_index
 				    clamp_to_edge,         //
 				    clamp_to_border_black, //
+				    invert_source_y,       //
 				    state);                //
 				VK_CHK_WITH_GOTO(ret, "do_cylinder_layer", err_layer);
 				break;
@@ -785,6 +796,7 @@ comp_render_gfx_layers(struct render_gfx *render,
 				    view,                  // view_index
 				    clamp_to_edge,         //
 				    clamp_to_border_black, //
+				    invert_source_y,       //
 				    state);                //
 				VK_CHK_WITH_GOTO(ret, "do_equirect2_layer", err_layer);
 				break;
@@ -796,6 +808,8 @@ comp_render_gfx_layers(struct render_gfx *render,
 				    view,                  // view_index
 				    clamp_to_edge,         //
 				    clamp_to_border_black, //
+				    invert_source_y,       //
+				    clamp_projection_to_edge, //
 				    state);                //
 				VK_CHK_WITH_GOTO(ret, "do_projection_layer", err_layer);
 				break;
@@ -806,6 +820,7 @@ comp_render_gfx_layers(struct render_gfx *render,
 				    view,                  // view_index
 				    clamp_to_edge,         //
 				    clamp_to_border_black, //
+				    invert_source_y,       //
 				    state);                //
 				VK_CHK_WITH_GOTO(ret, "do_quad_layer", err_layer);
 				break;
@@ -835,7 +850,8 @@ comp_render_gfx_layers(struct render_gfx *render,
 		    render,            //
 		    view,              // view_index
 		    viewport_data,     // viewport_data
-		    viewport_data);    // scissor_data
+		    viewport_data,     // scissor_data
+		    flip_output_y);    // flip output image vertically
 
 		// Only source for data here, read only.
 		const struct gfx_layer_view_state *state = &ls.views[view];
@@ -877,16 +893,20 @@ comp_render_gfx_layers(struct render_gfx *render,
 	}
 
 
+	const bool release_to_foreign = release_queue_family_index != VK_QUEUE_FAMILY_IGNORED;
 	cmd_barrier_view_squash_images(                    //
 	    render->r->vk,                                 //
 	    d,                                             //
 	    render->r->cmd,                                // cmd
 	    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,          // src_access_mask
-	    VK_ACCESS_SHADER_READ_BIT,                     // dst_access_mask
+	    release_to_foreign ? 0 : VK_ACCESS_SHADER_READ_BIT, // dst_access_mask
 	    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,      // transition_from
 	    transition_to,                                 //
 	    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, // src_stage_mask
-	    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);        // dst_stage_mask
+	    release_to_foreign ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+	                       : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, // dst_stage_mask
+	    release_to_foreign ? vk->main_queue->family_index : VK_QUEUE_FAMILY_IGNORED,
+	    release_queue_family_index);
 
 	return;
 
@@ -961,7 +981,10 @@ comp_render_gfx_dispatch(struct render_gfx *render,
 		    layers,             //
 		    layer_count,        //
 		    d,                  //
-		    transition_to);     //
+		    false,              //
+		    false,              //
+		    transition_to,      //
+		    VK_QUEUE_FAMILY_IGNORED);
 
 		/*
 		 * Distortion.

@@ -1213,20 +1213,19 @@ comp_target_swapchain_mark_timing_point(struct comp_target *ct,
                                         int64_t when_ns)
 {
 	struct comp_target_swapchain *cts = (struct comp_target_swapchain *)ct;
-	assert(frame_id == cts->current_frame_id);
 
 	switch (point) {
 	case COMP_TARGET_TIMING_POINT_WAKE_UP:
-		u_pc_mark_point(cts->upc, U_TIMING_POINT_WAKE_UP, cts->current_frame_id, when_ns);
+		u_pc_mark_point(cts->upc, U_TIMING_POINT_WAKE_UP, frame_id, when_ns);
 		break;
 	case COMP_TARGET_TIMING_POINT_BEGIN:
-		u_pc_mark_point(cts->upc, U_TIMING_POINT_BEGIN, cts->current_frame_id, when_ns);
+		u_pc_mark_point(cts->upc, U_TIMING_POINT_BEGIN, frame_id, when_ns);
 		break;
 	case COMP_TARGET_TIMING_POINT_SUBMIT_BEGIN:
-		u_pc_mark_point(cts->upc, U_TIMING_POINT_SUBMIT_BEGIN, cts->current_frame_id, when_ns);
+		u_pc_mark_point(cts->upc, U_TIMING_POINT_SUBMIT_BEGIN, frame_id, when_ns);
 		break;
 	case COMP_TARGET_TIMING_POINT_SUBMIT_END:
-		u_pc_mark_point(cts->upc, U_TIMING_POINT_SUBMIT_END, cts->current_frame_id, when_ns);
+		u_pc_mark_point(cts->upc, U_TIMING_POINT_SUBMIT_END, frame_id, when_ns);
 		break;
 	default: assert(false);
 	}

@@ -58,7 +58,9 @@ chl_scratch_ensure(struct chl_scratch *scratch,
 	    rr,                                        // struct render_resources
 	    format,                                    // format
 	    VK_ATTACHMENT_LOAD_OP_CLEAR,               // load_op
-	    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL); // final_layout
+	    VK_IMAGE_LAYOUT_UNDEFINED,                 // initial_layout
+	    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,  // final_layout
+	    false);                                    // flip_y
 	if (!bret) {
 		VK_ERROR(vk, "render_gfx_render_pass_init: false");
 		return false;

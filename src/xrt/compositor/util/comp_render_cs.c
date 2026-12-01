@@ -784,7 +784,9 @@ comp_render_cs_layers(struct render_compute *render,
 	    VK_IMAGE_LAYOUT_UNDEFINED,             // transition_from
 	    VK_IMAGE_LAYOUT_GENERAL,               // transition_to
 	    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,    // src_stage_mask
-	    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT); // dst_stage_mask
+	    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,  // dst_stage_mask
+	    VK_QUEUE_FAMILY_IGNORED,               // src_queue_family_index
+	    VK_QUEUE_FAMILY_IGNORED);              // dst_queue_family_index
 
 	for (uint32_t view_index = 0; view_index < d->squash_view_count; view_index++) {
 		const struct comp_render_view_data *view = &d->views[view_index];
@@ -813,7 +815,9 @@ comp_render_cs_layers(struct render_compute *render,
 	    VK_IMAGE_LAYOUT_GENERAL,               // transition_from
 	    transition_to,                         //
 	    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,  // src_stage_mask
-	    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT); // dst_stage_mask
+	    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,  // dst_stage_mask
+	    VK_QUEUE_FAMILY_IGNORED,               // src_queue_family_index
+	    VK_QUEUE_FAMILY_IGNORED);              // dst_queue_family_index
 }
 
 void

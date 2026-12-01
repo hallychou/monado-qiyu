@@ -14,12 +14,21 @@ struct vk_bundle;
 struct xrt_device;
 struct xrt_tracking_origin;
 
+#define QIYU_OUTPUT_SLOT_COUNT 4
+#define QIYU_OUTPUT_EYE_COUNT 2
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 bool
 qiyu_driver_start_vr(ANativeWindow *window);
+
+void
+qiyu_driver_pause_vr(void);
+
+bool
+qiyu_driver_resume_vr(ANativeWindow *window);
 
 void
 qiyu_driver_stop_vr(void);
@@ -37,12 +46,10 @@ int32_t
 qiyu_driver_acquire_output_slot(void);
 
 bool
-qiyu_driver_record_output_copy(int32_t slot,
-                               VkCommandBuffer command_buffer,
-                               VkImage left_source,
-                               VkImage right_source,
-                               VkExtent2D extent,
-                               VkImageLayout source_layout);
+qiyu_driver_prepare_output_slot(int32_t slot, VkCommandBuffer cmd);
+
+VkImage
+qiyu_driver_get_output_image(int32_t slot, uint32_t eye);
 
 bool
 qiyu_driver_submit_output_slot(int32_t slot, int64_t frame_id);
@@ -51,7 +58,11 @@ void
 qiyu_driver_cancel_output_slot(int32_t slot);
 
 bool
-qiyu_driver_capture_frame(int64_t frame_id, int64_t *out_display_time_ns);
+qiyu_driver_capture_frame(int64_t frame_id,
+                          int64_t desired_present_time_ns,
+                          int64_t frame_period_ns,
+                          int64_t *inout_predicted_display_time_ns,
+                          int64_t *out_present_to_display_offset_ns);
 
 struct xrt_device *
 qiyu_hmd_create(void);

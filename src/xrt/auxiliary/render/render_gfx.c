@@ -43,6 +43,7 @@ XRT_CHECK_RESULT static VkResult
 create_implicit_render_pass(struct vk_bundle *vk,
                             VkFormat format,
                             VkAttachmentLoadOp load_op,
+                            VkImageLayout initial_layout,
                             VkImageLayout final_layout,
                             VkRenderPass *out_render_pass)
 {
@@ -56,7 +57,7 @@ create_implicit_render_pass(struct vk_bundle *vk,
 	        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
 	        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
 	        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-	        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+	        .initialLayout = initial_layout,
 	        .finalLayout = final_layout,
 	        .flags = 0,
 	    },
@@ -339,6 +340,7 @@ create_layer_pipeline(struct vk_bundle *vk,
                       VkPipelineLayout pipeline_layout,
                       VkPipelineCache pipeline_cache,
                       VkBlendFactor src_blend_factor,
+                      bool flip_y,
                       VkShaderModule module_vert,
                       VkShaderModule module_frag,
                       VkPipeline *out_pipeline)
@@ -385,7 +387,7 @@ create_layer_pipeline(struct vk_bundle *vk,
 	    .rasterizerDiscardEnable = VK_FALSE,
 	    .polygonMode = polygonMode,
 	    .cullMode = VK_CULL_MODE_BACK_BIT,
-	    .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+	    .frontFace = flip_y ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE,
 	    .lineWidth = 1.0f,
 	};
 
@@ -526,6 +528,7 @@ create_mesh_pipeline(struct vk_bundle *vk,
                      uint32_t mesh_index_count_total,
                      uint32_t mesh_stride,
                      const struct mesh_params *params,
+                     bool flip_y,
                      VkShaderModule mesh_vert,
                      VkShaderModule mesh_frag,
                      VkPipeline *out_mesh_pipeline)
@@ -553,7 +556,7 @@ create_mesh_pipeline(struct vk_bundle *vk,
 	    .rasterizerDiscardEnable = VK_FALSE,
 	    .polygonMode = polygonMode,
 	    .cullMode = VK_CULL_MODE_BACK_BIT,
-	    .frontFace = VK_FRONT_FACE_CLOCKWISE,
+	    .frontFace = flip_y ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE,
 	    .lineWidth = 1.0f,
 	};
 
@@ -712,7 +715,9 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
                             struct render_resources *r,
                             VkFormat format,
                             VkAttachmentLoadOp load_op,
-                            VkImageLayout final_layout)
+                            VkImageLayout initial_layout,
+                            VkImageLayout final_layout,
+                            bool flip_y)
 {
 	struct vk_bundle *vk = r->vk;
 	VkResult ret;
@@ -721,6 +726,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    vk,                            //
 	    format,                        // target_format
 	    load_op,                       //
+	    initial_layout,                //
 	    final_layout,                  //
 	    &rgrp->render_pass);           // out_render_pass
 	VK_CHK_WITH_RET(ret, "create_implicit_render_pass", false);
@@ -739,6 +745,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->mesh.index_count_total, //
 	    r->mesh.stride,            //
 	    &simple_params,            //
+	    flip_y,                    //
 	    r->shaders->mesh_vert,     //
 	    r->shaders->mesh_frag,     //
 	    &rgrp->mesh.pipeline);     // out_mesh_pipeline
@@ -758,6 +765,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->mesh.index_count_total,      //
 	    r->mesh.stride,                 //
 	    &timewarp_params,               //
+	    flip_y,                         //
 	    r->shaders->mesh_vert,          //
 	    r->shaders->mesh_frag,          //
 	    &rgrp->mesh.pipeline_timewarp); // out_mesh_pipeline
@@ -774,6 +782,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->gfx.layer.shared.pipeline_layout,        //
 	    r->pipeline_cache,                          //
 	    blend_factor_premultiplied_alpha,           // src_blend_factor
+	    flip_y,                                     //
 	    r->shaders->layer_cylinder_vert,            //
 	    r->shaders->layer_cylinder_frag,            //
 	    &rgrp->layer.cylinder_premultiplied_alpha); // out_pipeline
@@ -787,6 +796,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->gfx.layer.shared.pipeline_layout,          //
 	    r->pipeline_cache,                            //
 	    blend_factor_unpremultiplied_alpha,           // src_blend_factor
+	    flip_y,                                     //
 	    r->shaders->layer_cylinder_vert,              // module_vert
 	    r->shaders->layer_cylinder_frag,              // module_frag
 	    &rgrp->layer.cylinder_unpremultiplied_alpha); // out_pipeline
@@ -801,6 +811,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->gfx.layer.shared.pipeline_layout,         //
 	    r->pipeline_cache,                           //
 	    blend_factor_premultiplied_alpha,            // src_blend_factor
+	    flip_y,                                      //
 	    r->shaders->layer_equirect2_vert,            // module_vert
 	    r->shaders->layer_equirect2_frag,            // module_frag
 	    &rgrp->layer.equirect2_premultiplied_alpha); // out_pipeline
@@ -814,6 +825,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->gfx.layer.shared.pipeline_layout,           //
 	    r->pipeline_cache,                             //
 	    blend_factor_unpremultiplied_alpha,            // src_blend_factor
+	    flip_y,                                      //
 	    r->shaders->layer_equirect2_vert,              // module_vert
 	    r->shaders->layer_equirect2_frag,              // module_frag
 	    &rgrp->layer.equirect2_unpremultiplied_alpha); // out_pipeline
@@ -828,6 +840,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->gfx.layer.shared.pipeline_layout,    //
 	    r->pipeline_cache,                      //
 	    blend_factor_premultiplied_alpha,       // src_blend_factor
+	    flip_y,                                 //
 	    r->shaders->layer_projection_vert,      // module_vert
 	    r->shaders->layer_projection_frag,      // module_frag
 	    &rgrp->layer.proj_premultiplied_alpha); // out_pipeline
@@ -841,6 +854,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->gfx.layer.shared.pipeline_layout,      //
 	    r->pipeline_cache,                        //
 	    blend_factor_unpremultiplied_alpha,       // src_blend_factor
+	    flip_y,                                   //
 	    r->shaders->layer_projection_vert,        // module_vert
 	    r->shaders->layer_projection_frag,        // module_frag
 	    &rgrp->layer.proj_unpremultiplied_alpha); // out_pipeline
@@ -855,6 +869,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->gfx.layer.shared.pipeline_layout,    //
 	    r->pipeline_cache,                      //
 	    blend_factor_premultiplied_alpha,       // src_blend_factor
+	    flip_y,                                     //
 	    r->shaders->layer_quad_vert,            // module_vert
 	    r->shaders->layer_quad_frag,            // module_frag
 	    &rgrp->layer.quad_premultiplied_alpha); // out_pipeline
@@ -867,6 +882,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->gfx.layer.shared.pipeline_layout,      //
 	    r->pipeline_cache,                        //
 	    blend_factor_unpremultiplied_alpha,       // src_blend_factor
+	    flip_y,                                       //
 	    r->shaders->layer_quad_vert,              // module_vert
 	    r->shaders->layer_quad_frag,              // module_frag
 	    &rgrp->layer.quad_unpremultiplied_alpha); // out_pipeline
@@ -1109,7 +1125,8 @@ void
 render_gfx_begin_view(struct render_gfx *render,
                       uint32_t view,
                       const struct render_viewport_data *viewport_data,
-                      const render_scissor_data_t *scissor_data)
+                      const render_scissor_data_t *scissor_data,
+                      bool flip_y)
 {
 	struct vk_bundle *vk = vk_from_render(render);
 
@@ -1125,9 +1142,9 @@ render_gfx_begin_view(struct render_gfx *render,
 
 	const VkViewport viewport = {
 	    .x = (float)viewport_data->x,
-	    .y = (float)viewport_data->y,
+	    .y = flip_y ? (float)(viewport_data->y + viewport_data->h) : (float)viewport_data->y,
 	    .width = (float)viewport_data->w,
-	    .height = (float)viewport_data->h,
+	    .height = flip_y ? -(float)viewport_data->h : (float)viewport_data->h,
 	    .minDepth = 0.0f,
 	    .maxDepth = 1.0f,
 	};

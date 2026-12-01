@@ -13,6 +13,7 @@ import android.util.Log;
 import androidx.annotation.CheckResult;
 import androidx.annotation.NonNull;
 import java.security.InvalidParameterException;
+import java.util.function.LongConsumer;
 
 /**
  * Object that tracks the native counterpart object for a type. Must be initialized on construction,
@@ -52,6 +53,9 @@ public final class NativeCounterpart {
      */
     private boolean usedByNativeCode = false;
 
+    /** Guarded by usedByNativeCodeSync. */
+    private int nativePointerCallbacksInFlight = 0;
+
     /** Contains the pointer to the native counterpart object. */
     private long nativePointer = 0;
 
@@ -87,6 +91,7 @@ public final class NativeCounterpart {
      * @param TAG Your owning class's logging tag
      */
     public void markAsDiscardedByNative(String TAG) {
+        boolean interrupted = false;
         synchronized (usedByNativeCodeSync) {
             if (!usedByNativeCode) {
                 Log.w(
@@ -97,6 +102,41 @@ public final class NativeCounterpart {
             usedByNativeCode = false;
             nativePointer = 0;
             usedByNativeCodeSync.notifyAll();
+            while (nativePointerCallbacksInFlight > 0) {
+                try {
+                    usedByNativeCodeSync.wait();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Run a callback while keeping the native counterpart alive.
+     *
+     * @return true if the callback was run.
+     */
+    public boolean withNativePointer(@NonNull LongConsumer callback) {
+        final long pointer;
+        synchronized (usedByNativeCodeSync) {
+            if (!usedByNativeCode || nativePointer == 0) {
+                return false;
+            }
+            pointer = nativePointer;
+            nativePointerCallbacksInFlight++;
+        }
+        try {
+            callback.accept(pointer);
+            return true;
+        } finally {
+            synchronized (usedByNativeCodeSync) {
+                nativePointerCallbacksInFlight--;
+                usedByNativeCodeSync.notifyAll();
+            }
         }
     }
 
@@ -122,7 +162,7 @@ public final class NativeCounterpart {
     public boolean blockUntilNativeDiscard(@NonNull String TAG) {
         try {
             synchronized (usedByNativeCodeSync) {
-                while (usedByNativeCode) {
+                while (usedByNativeCode || nativePointerCallbacksInFlight > 0) {
                     usedByNativeCodeSync.wait();
                 }
                 return true;

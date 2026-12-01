@@ -46,6 +46,9 @@ struct xrt_android_display_metrics
  */
 struct android_custom_surface;
 
+typedef void (*android_custom_surface_created_callback)(void *userdata, ANativeWindow *window);
+typedef void (*android_custom_surface_destroyed_callback)(void *userdata);
+
 /*!
  * Start adding a custom surface to a window.
  *
@@ -100,6 +103,19 @@ android_custom_surface_destroy(struct android_custom_surface **ptr_custom_surfac
  */
 ANativeWindow *
 android_custom_surface_wait_get_surface(struct android_custom_surface *custom_surface, uint64_t timeout_ms);
+
+void
+android_custom_surface_set_lifecycle_callbacks(
+    struct android_custom_surface *custom_surface,
+    void *userdata,
+    android_custom_surface_created_callback created_callback,
+    android_custom_surface_destroyed_callback destroyed_callback);
+
+void
+android_custom_surface_notify_created(struct android_custom_surface *custom_surface, ANativeWindow *window);
+
+void
+android_custom_surface_notify_destroyed(struct android_custom_surface *custom_surface);
 
 bool
 android_custom_surface_get_display_metrics(struct _JavaVM *vm,

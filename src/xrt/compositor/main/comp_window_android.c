@@ -67,6 +67,24 @@ get_vk(struct comp_window_android *cwa)
 	return &cwa->base.base.c->base.vk;
 }
 
+#ifdef XRT_BUILD_DRIVER_QIYU
+static void
+qiyu_surface_created(void *userdata, struct ANativeWindow *window)
+{
+	struct comp_window_android *cwa = (struct comp_window_android *)userdata;
+	if (!qiyu_driver_resume_vr(window)) {
+		COMP_ERROR(cwa->base.base.c, "Failed to resume the Qiyu VR service after surface recreation");
+	}
+}
+
+static void
+qiyu_surface_destroyed(void *userdata)
+{
+	(void)userdata;
+	qiyu_driver_pause_vr();
+}
+#endif
+
 static bool
 comp_window_android_init(struct comp_target *ct)
 {
@@ -195,6 +213,8 @@ comp_window_android_init_swapchain(struct comp_target *ct, uint32_t width, uint3
 			COMP_ERROR(ct->c, "Could not start the Qiyu SDK surface");
 			return false;
 		}
+		android_custom_surface_set_lifecycle_callbacks(
+		    cwa->qiyu_surface, cwa, qiyu_surface_created, qiyu_surface_destroyed);
 		qiyu_window = android_custom_surface_wait_get_surface(cwa->qiyu_surface, 2000);
 		if (qiyu_window == NULL) {
 			COMP_ERROR(ct->c, "Could not get the Qiyu SDK ANativeWindow");

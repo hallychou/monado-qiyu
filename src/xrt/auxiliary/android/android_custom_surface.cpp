@@ -24,6 +24,12 @@
 
 #include <android/native_window_jni.h>
 
+#include <jni.h>
+
+#include <cstdint>
+#include <mutex>
+#include <vector>
+
 using wrap::android::content::Context;
 using wrap::android::graphics::PixelFormat;
 using wrap::android::hardware::display::DisplayManager;
@@ -41,7 +47,86 @@ struct android_custom_surface
 
 	MonadoView monadoView{};
 	jni::Class monadoViewClass{};
+	std::mutex lifecycle_callback_mutex;
+	void *lifecycle_callback_userdata = nullptr;
+	android_custom_surface_created_callback created_callback = nullptr;
+	android_custom_surface_destroyed_callback destroyed_callback = nullptr;
 };
+
+namespace {
+
+std::mutex g_monado_view_registration_mutex;
+std::vector<jweak> g_registered_monado_view_classes;
+
+void
+native_surface_created(JNIEnv *env, jclass, jlong native_pointer, jobject surface)
+{
+	if (native_pointer == 0 || surface == nullptr) {
+		return;
+	}
+
+	ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
+	if (window == nullptr) {
+		U_LOG_E("Could not get ANativeWindow from the recreated MonadoView surface");
+		return;
+	}
+
+	auto *custom_surface = reinterpret_cast<android_custom_surface *>(static_cast<uintptr_t>(native_pointer));
+	android_custom_surface_notify_created(custom_surface, window);
+	ANativeWindow_release(window);
+}
+
+void
+native_surface_destroyed(JNIEnv *, jclass, jlong native_pointer)
+{
+	if (native_pointer == 0) {
+		return;
+	}
+
+	auto *custom_surface = reinterpret_cast<android_custom_surface *>(static_cast<uintptr_t>(native_pointer));
+	android_custom_surface_notify_destroyed(custom_surface);
+}
+
+bool
+register_monado_view_lifecycle_natives(JNIEnv *env, jclass clazz)
+{
+	std::lock_guard<std::mutex> lock(g_monado_view_registration_mutex);
+	for (auto it = g_registered_monado_view_classes.begin(); it != g_registered_monado_view_classes.end();) {
+		if (env->IsSameObject(*it, nullptr) == JNI_TRUE) {
+			env->DeleteWeakGlobalRef(*it);
+			it = g_registered_monado_view_classes.erase(it);
+			continue;
+		}
+		if (env->IsSameObject(clazz, *it) == JNI_TRUE) {
+			return true;
+		}
+		++it;
+	}
+
+	JNINativeMethod methods[] = {
+	    {const_cast<char *>("nativeSurfaceCreated"), const_cast<char *>("(JLandroid/view/Surface;)V"),
+	     reinterpret_cast<void *>(native_surface_created)},
+	    {const_cast<char *>("nativeSurfaceDestroyed"), const_cast<char *>("(J)V"),
+	     reinterpret_cast<void *>(native_surface_destroyed)},
+	};
+	if (env->RegisterNatives(clazz, methods, sizeof(methods) / sizeof(methods[0])) != JNI_OK ||
+	    env->ExceptionCheck()) {
+		env->ExceptionClear();
+		U_LOG_E("Could not register MonadoView surface lifecycle callbacks");
+		return false;
+	}
+
+	jweak weak_class = env->NewWeakGlobalRef(clazz);
+	if (weak_class == nullptr || env->ExceptionCheck()) {
+		env->ExceptionClear();
+		U_LOG_E("Could not retain the MonadoView class for lifecycle callback registration");
+		return false;
+	}
+	g_registered_monado_view_classes.push_back(weak_class);
+	return true;
+}
+
+} // namespace
 
 
 android_custom_surface::android_custom_surface() {}
@@ -75,6 +160,11 @@ android_custom_surface_async_start(
 
 		// Teach the wrapper our class before we start to use it.
 		MonadoView::staticInitClass((jclass)clazz.object().getHandle());
+		JNIEnv *env = jni::env();
+		if (env == nullptr ||
+		    !register_monado_view_lifecycle_natives(env, (jclass)clazz.object().getHandle())) {
+			return nullptr;
+		}
 		std::unique_ptr<android_custom_surface> ret = std::make_unique<android_custom_surface>();
 
 		// the 0 is to avoid this being considered "temporary" and to
@@ -191,6 +281,58 @@ android_custom_surface_wait_get_surface(struct android_custom_surface *custom_su
 		return nullptr;
 	}
 	return ANativeWindow_fromSurface(jni::env(), surf.object().makeLocalReference());
+}
+
+void
+android_custom_surface_set_lifecycle_callbacks(
+    struct android_custom_surface *custom_surface,
+    void *userdata,
+    android_custom_surface_created_callback created_callback,
+    android_custom_surface_destroyed_callback destroyed_callback)
+{
+	if (custom_surface == nullptr) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(custom_surface->lifecycle_callback_mutex);
+	custom_surface->lifecycle_callback_userdata = userdata;
+	custom_surface->created_callback = created_callback;
+	custom_surface->destroyed_callback = destroyed_callback;
+}
+
+void
+android_custom_surface_notify_created(struct android_custom_surface *custom_surface, ANativeWindow *window)
+{
+	if (custom_surface == nullptr || window == nullptr) {
+		return;
+	}
+	android_custom_surface_created_callback callback = nullptr;
+	void *userdata = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(custom_surface->lifecycle_callback_mutex);
+		callback = custom_surface->created_callback;
+		userdata = custom_surface->lifecycle_callback_userdata;
+	}
+	if (callback != nullptr) {
+		callback(userdata, window);
+	}
+}
+
+void
+android_custom_surface_notify_destroyed(struct android_custom_surface *custom_surface)
+{
+	if (custom_surface == nullptr) {
+		return;
+	}
+	android_custom_surface_destroyed_callback callback = nullptr;
+	void *userdata = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(custom_surface->lifecycle_callback_mutex);
+		callback = custom_surface->destroyed_callback;
+		userdata = custom_surface->lifecycle_callback_userdata;
+	}
+	if (callback != nullptr) {
+		callback(userdata);
+	}
 }
 
 bool

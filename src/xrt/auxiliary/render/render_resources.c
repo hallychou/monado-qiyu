@@ -921,6 +921,117 @@ render_resources_init(struct render_resources *r,
 	return true;
 }
 
+bool
+render_resources_init_frame(struct render_resources *frame, const struct render_resources *base)
+{
+	if (frame == NULL || base == NULL || base->vk == NULL || base->gfx.shared_ubo.size == 0) {
+		return false;
+	}
+
+	*frame = *base;
+
+	struct vk_bundle *vk = base->vk;
+	frame->cmd_pool = VK_NULL_HANDLE;
+	frame->cmd = VK_NULL_HANDLE;
+	frame->query_pool = VK_NULL_HANDLE;
+	frame->gfx.ubo_and_src_descriptor_pool = VK_NULL_HANDLE;
+	U_ZERO(&frame->gfx.shared_ubo);
+
+	VkResult ret;
+	const VkCommandPoolCreateInfo command_pool_info = {
+	    .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+	    .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+	    .queueFamilyIndex = vk->main_queue->family_index,
+	};
+	ret = vk->vkCreateCommandPool(vk->device, &command_pool_info, NULL, &frame->cmd_pool);
+	if (ret != VK_SUCCESS) {
+		VK_ERROR(vk, "vkCreateCommandPool for frame resources: %s", vk_str_result(ret));
+		goto error;
+	}
+
+	const VkCommandBufferAllocateInfo command_buffer_info = {
+	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+	    .commandPool = frame->cmd_pool,
+	    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+	    .commandBufferCount = 1,
+	};
+	ret = vk->vkAllocateCommandBuffers(vk->device, &command_buffer_info, &frame->cmd);
+	if (ret != VK_SUCCESS) {
+		VK_ERROR(vk, "vkAllocateCommandBuffers for frame resources: %s", vk_str_result(ret));
+		goto error;
+	}
+
+	const uint32_t layer_shader_count = RENDER_MAX_LAYER_RUNS_COUNT(frame) * RENDER_MAX_LAYERS;
+	const uint32_t mesh_shader_count = RENDER_MAX_LAYER_RUNS_COUNT(frame);
+	const struct vk_descriptor_pool_info descriptor_pool_info = {
+	    .uniform_per_descriptor_count = 1,
+	    .sampler_per_descriptor_count = 1,
+	    .storage_image_per_descriptor_count = 0,
+	    .storage_buffer_per_descriptor_count = 0,
+	    .descriptor_count = layer_shader_count + mesh_shader_count,
+	    .freeable = false,
+	};
+	ret = vk_create_descriptor_pool(vk, &descriptor_pool_info, &frame->gfx.ubo_and_src_descriptor_pool);
+	if (ret != VK_SUCCESS) {
+		VK_ERROR(vk, "vk_create_descriptor_pool for frame resources: %s", vk_str_result(ret));
+		goto error;
+	}
+
+	ret = render_buffer_init(vk, &frame->gfx.shared_ubo, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+	                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+	                         base->gfx.shared_ubo.size);
+	if (ret != VK_SUCCESS) {
+		VK_ERROR(vk, "render_buffer_init for frame resources: %s", vk_str_result(ret));
+		goto error;
+	}
+	ret = render_buffer_map(vk, &frame->gfx.shared_ubo);
+	if (ret != VK_SUCCESS) {
+		VK_ERROR(vk, "render_buffer_map for frame resources: %s", vk_str_result(ret));
+		goto error;
+	}
+
+	const VkQueryPoolCreateInfo query_pool_info = {
+	    .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+	    .queryType = VK_QUERY_TYPE_TIMESTAMP,
+	    .queryCount = 2,
+	};
+	ret = vk->vkCreateQueryPool(vk->device, &query_pool_info, NULL, &frame->query_pool);
+	if (ret != VK_SUCCESS) {
+		VK_ERROR(vk, "vkCreateQueryPool for frame resources: %s", vk_str_result(ret));
+		goto error;
+	}
+
+	return true;
+
+error:
+	render_resources_fini_frame(frame);
+	return false;
+}
+
+void
+render_resources_fini_frame(struct render_resources *frame)
+{
+	if (frame == NULL || frame->vk == NULL) {
+		return;
+	}
+
+	struct vk_bundle *vk = frame->vk;
+	if (frame->query_pool != VK_NULL_HANDLE) {
+		vk->vkDestroyQueryPool(vk->device, frame->query_pool, NULL);
+	}
+	if (frame->gfx.shared_ubo.buffer != VK_NULL_HANDLE) {
+		render_buffer_fini(vk, &frame->gfx.shared_ubo);
+	}
+	if (frame->gfx.ubo_and_src_descriptor_pool != VK_NULL_HANDLE) {
+		vk->vkDestroyDescriptorPool(vk->device, frame->gfx.ubo_and_src_descriptor_pool, NULL);
+	}
+	if (frame->cmd_pool != VK_NULL_HANDLE) {
+		vk->vkDestroyCommandPool(vk->device, frame->cmd_pool, NULL);
+	}
+
+	U_ZERO(frame);
+}
+
 void
 render_resources_fini(struct render_resources *r)
 {
