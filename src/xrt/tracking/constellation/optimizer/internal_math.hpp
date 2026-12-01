@@ -131,6 +131,26 @@ public: // Methods
 	}
 
 	/*!
+	 * Returns the data as an Eigen vector, asserts the data is already seeded.
+	 */
+	Eigen::Ref<Vector<T, N>>
+	dataVec()
+	{
+		assert(this->seeded);
+		return this->vec;
+	}
+
+	/*!
+	 * Returns the data as an Eigen vector, asserts the data is already seeded.
+	 */
+	Eigen::Ref<const Vector<T, N>>
+	dataVec() const
+	{
+		assert(this->seeded);
+		return this->vec;
+	}
+
+	/*!
 	 * Returns the vector for you to write into and seed. Assumes you have seeded it after this function is called.
 	 */
 	VectorType &

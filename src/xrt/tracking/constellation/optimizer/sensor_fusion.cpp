@@ -122,6 +122,12 @@ constexpr uint32_t kImuCollectAttempts = 4;
  */
 constexpr double kMaxSeedVelocityMetersPerSecond = 10.0;
 
+/*!
+ * Longest IMU interval to propagate a position seed across, roughly how long until we can no longer trust the dead
+ * reckoned position in favour of the PnP position.
+ */
+constexpr double kMaxSeedPositionPropagationSeconds = 0.5;
+
 //! The maximum gap between keyframes in seconds
 constexpr double kMaxTimeBetweenKeyframesSeconds = 5.0;
 
@@ -835,14 +841,14 @@ private:
 };
 
 /*!
- * The observation-derived world pose of the device at `keyframe`, or `false` if the keyframe holds no
+ * The observation-derived world pose of the device at `keyframe`, or `std::nullopt` if the keyframe holds no
  * observation of it.
  *
  * Where several cameras of the mosaic saw the device, the one with the most blobs wins: its PnP seed is the
  * best-conditioned of the set, and averaging across cameras would need a rotation mean this has no use for elsewhere.
  */
-bool
-observedDevicePoseLocked(const Keyframe &keyframe, xrt_pose &out_Tcv_world_device)
+std::optional<xrt_pose>
+observedDevicePoseLocked(const Keyframe &keyframe)
 {
 	const DeviceObservation *best = nullptr;
 
@@ -855,12 +861,12 @@ observedDevicePoseLocked(const Keyframe &keyframe, xrt_pose &out_Tcv_world_devic
 	}
 
 	if (best == nullptr) {
-		return false;
+		return std::nullopt;
 	}
 
-	math_pose_transform(&best->Tcv_world_cam, &best->Tcv_cam_device_seed, &out_Tcv_world_device);
-
-	return true;
+	xrt_pose Tcv_world_device;
+	math_pose_transform(&best->Tcv_world_cam, &best->Tcv_cam_device_seed, &Tcv_world_device);
+	return Tcv_world_device;
 }
 
 /*!
@@ -891,25 +897,25 @@ seedVelocityLocked(const SensorFusion &fusion, uint32_t keyframe_age, const xrt_
 	for (uint32_t age = keyframe_age; age-- > 0;) {
 		const Keyframe &newer = fusion.keyframeLocked(age);
 
-		if (!observedDevicePoseLocked(newer, Tcv_world_device_newer)) {
-			continue;
-		}
+		if (auto p = observedDevicePoseLocked(newer)) {
+			Tcv_world_device_newer = *p;
 
-		newer_timestamp_ns = newer.timestamp_ns;
-		have_neighbour = true;
-		break;
+			newer_timestamp_ns = newer.timestamp_ns;
+			have_neighbour = true;
+			break;
+		}
 	}
 
 	for (uint32_t age = keyframe_age + 1; age < fusion.num_keyframes; age++) {
 		const Keyframe &older = fusion.keyframeLocked(age);
 
-		if (!observedDevicePoseLocked(older, Tcv_world_device_older)) {
-			continue;
-		}
+		if (auto p = observedDevicePoseLocked(older)) {
+			Tcv_world_device_older = *p;
 
-		older_timestamp_ns = older.timestamp_ns;
-		have_neighbour = true;
-		break;
+			older_timestamp_ns = older.timestamp_ns;
+			have_neighbour = true;
+			break;
+		}
 	}
 
 	// The only keyframe in the window that sees this device, so there is nothing to difference against.
@@ -1441,6 +1447,86 @@ struct SensorFusionProblem
 	}
 
 	/*!
+	 * Seeds a keyframe's state and bias by IMU propagation from its
+	 * predecessor, falling back to PnP. Call oldest keyframe first.
+	 */
+	void
+	seedKeyframeLocked(SensorFusion &fusion,
+	                   uint32_t keyframe_age,
+	                   uint32_t keyframe_mask,
+	                   const DeviceImuCalibration &latest_imu_calib)
+	{
+		ParameterBlocks &blocks = this->parameter_blocks;
+
+		const uint32_t keyframe_idx = fusion.keyframeIdxLocked(keyframe_age);
+		auto &keyframe_block = blocks.keyframes[keyframe_idx];
+		auto &imu_bias_block = blocks.keyframe_imu_biases[keyframe_idx];
+
+		// The interval ending here, if the predecessor is in the solve.
+		const PreintegratedImuSamples *interval = nullptr;
+		uint32_t start_idx = 0;
+
+		const uint32_t start_age = keyframe_age + 1;
+		if (start_age < fusion.num_keyframes && (keyframe_mask & (1u << start_age)) != 0) {
+			const auto &preintegration = fusion.preintegrationLocked(keyframe_age);
+			start_idx = fusion.keyframeIdxLocked(start_age);
+
+			if (preintegration.state != DevicePreintegrationState::Dirty &&
+			    preintegration.state != DevicePreintegrationState::Empty &&
+			    blocks.keyframes[start_idx].seeded && blocks.keyframe_imu_biases[start_idx].seeded) {
+				interval = &preintegration.imu_preintegration;
+			}
+		}
+
+		if (!imu_bias_block.seeded) {
+			if (interval != nullptr) {
+				// Carried over so the random walk starts at zero.
+				imu_bias_block.seedVec() = blocks.keyframe_imu_biases[start_idx].dataVec();
+			} else {
+				ImuBias<double>(map_vec3_f64(latest_imu_calib.accel_bias),
+				                map_vec3_f64(latest_imu_calib.gyro_bias),
+				                map_vec3_f64(latest_imu_calib.accel_scale))
+				    .pack(imu_bias_block.seedVec());
+			}
+		}
+
+		if (keyframe_block.seeded) {
+			return;
+		}
+
+		std::optional<xrt_pose> Tcv_world_model = observedDevicePoseLocked(fusion.keyframeLocked(keyframe_age));
+		if (Tcv_world_model.has_value()) {
+			const Vector3d velocity = seedVelocityLocked(fusion, keyframe_age, Tcv_world_model.value());
+
+			// PnP already gives the LED model pose.
+			PoseWithVelocity<double>(Tcv_world_model.value(), velocity).pack(keyframe_block.seedVec());
+		}
+
+		// If we have an interval (almost always) and the right data parameters are seeded
+		if (interval != nullptr && blocks.world_gravity.seeded && blocks.imu_extrinsics.seeded) {
+			const ImuExtrinsics<double> extrinsics(blocks.imu_extrinsics.dataVec());
+			const PoseWithVelocity<double> start_T_world_model(blocks.keyframes[start_idx].dataVec());
+
+			PoseWithVelocity<double> T_world_model = predictImuEndState(          //
+			    *interval,                                                        //
+			    extrinsics.toWorldImu(start_T_world_model),                       //
+			    ImuBias<double>(blocks.keyframe_imu_biases[start_idx].dataVec()), //
+			    WorldGravity<double>(blocks.world_gravity.dataVec()));            //
+
+			// Model and IMU share an origin, only rotation differs.
+			T_world_model.rotation =
+			    (T_world_model.rotation * extrinsics.Q_model_imu.conjugate()).normalized();
+
+			// If the interval is too wide, fall back to PnP positional seeding.
+			if (interval->dt > kMaxSeedPositionPropagationSeconds && Tcv_world_model.has_value()) {
+				T_world_model.translation = map_vec3(Tcv_world_model->position).cast<double>();
+			}
+
+			T_world_model.pack(keyframe_block.seedVec());
+		}
+	}
+
+	/*!
 	 * Releases the anchor of every keyframe state the prior does not cover.
 	 */
 	void
@@ -1587,10 +1673,19 @@ struct SensorFusionProblem
 			                              &this->quaternion_manifold,                   //
 			                              {ParameterBlockRef::Kind::ImuExtrinsics, 0}); //
 
-			// Add one device keyframe for each state the IMU chain reaches
 			auto &device_keyframe_blocks = blocks.keyframes;
+
+			// Oldest first, so each keyframe's predecessor is seeded.
+			for (uint32_t keyframe_age = fusion.num_keyframes; keyframe_age-- > 0;) {
+				if ((keyframe_mask & (1u << keyframe_age)) == 0) {
+					continue;
+				}
+
+				this->seedKeyframeLocked(fusion, keyframe_age, keyframe_mask, latest_imu_calib);
+			}
+
+			// Add one device keyframe for each state the IMU chain reaches
 			for (uint32_t keyframe_age = 0; keyframe_age < fusion.num_keyframes; keyframe_age++) {
-				const auto &keyframe = fusion.keyframeLocked(keyframe_age);
 				const auto keyframe_idx = fusion.keyframeIdxLocked(keyframe_age);
 
 				auto &keyframe_block = device_keyframe_blocks[keyframe_idx];
@@ -1599,13 +1694,6 @@ struct SensorFusionProblem
 				if ((keyframe_mask & (1u << keyframe_age)) == 0) {
 					// This keyframe is not in the solve
 					continue;
-				}
-
-				if (!imu_bias_block.seeded) {
-					ImuBias<double>(map_vec3_f64(latest_imu_calib.accel_bias),
-					                map_vec3_f64(latest_imu_calib.gyro_bias),
-					                map_vec3_f64(latest_imu_calib.accel_scale))
-					    .pack(imu_bias_block.seedVec());
 				}
 
 				// IMU bias for this keyframe
@@ -1639,19 +1727,6 @@ struct SensorFusionProblem
 					    imu_bias_block.data(), ImuBias<double>::kGyroBiasIndex + i, -kMaxGyroBias);
 					problem.SetParameterUpperBound(
 					    imu_bias_block.data(), ImuBias<double>::kGyroBiasIndex + i, kMaxGyroBias);
-				}
-
-				if (!keyframe_block.seeded) {
-					xrt_pose Tcv_world_model;
-					if (observedDevicePoseLocked(keyframe, Tcv_world_model)) {
-						const Vector3d velocity =
-						    seedVelocityLocked(fusion, keyframe_age, Tcv_world_model);
-
-						// Seed the pose, the PnP seed is already the LED model pose the block
-						// holds.
-						PoseWithVelocity<double>(Tcv_world_model, velocity)
-						    .pack(keyframe_block.seedVec());
-					}
 				}
 
 				// Pose
@@ -1919,8 +1994,9 @@ struct SensorFusionProblem
 
 		snapshot.num_late_samples_dropped = fusion->num_late_samples_dropped;
 
-		snapshot.world_gravity_mag =
-		    blocks.world_gravity.seeded ? WorldGravity<double>(blocks.world_gravity.vec).gravity_mag : 0.0;
+		snapshot.world_gravity_mag = blocks.world_gravity.seeded
+		                                 ? WorldGravity<double>(blocks.world_gravity.dataVec()).gravity_mag
+		                                 : 0.0;
 
 		SnapshotDevice &out_device = snapshot.device;
 
@@ -1932,7 +2008,7 @@ struct SensorFusionProblem
 		out_device.Qcv_model_imu = XRT_QUAT_IDENTITY;
 		if (blocks.imu_extrinsics.seeded) {
 			map_quat_f64(out_device.Qcv_model_imu) =
-			    ImuExtrinsics<double>(blocks.imu_extrinsics.vec).Q_model_imu.coeffs();
+			    ImuExtrinsics<double>(blocks.imu_extrinsics.dataVec()).Q_model_imu.coeffs();
 		}
 
 		snapshot.num_keyframes = fusion->num_keyframes;
@@ -1984,9 +2060,9 @@ struct SensorFusionProblem
 				continue;
 			}
 
-			const PoseWithVelocity<double> pose{pose_block.vec};
-			const ImuBias<double> bias{bias_block.vec};
-			const ImuExtrinsics<double> extrinsics{extrinsics_block.vec};
+			const PoseWithVelocity<double> pose{pose_block.dataVec()};
+			const ImuBias<double> bias{bias_block.dataVec()};
+			const ImuExtrinsics<double> extrinsics{extrinsics_block.dataVec()};
 
 			SolvedDeviceKeyframe &solved = out.device;
 			map_vec3_f64(solved.Tcv_world_device) = pose.translation;

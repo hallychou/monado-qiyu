@@ -407,6 +407,33 @@ computeImuResidual(const PreintegratedImuSamples &imu_preintegration,
 	    predicted_start_delta_velocity - corrected_start_delta_velocity;
 }
 
+//! IMU-frame end state at which computeImuResidual is zero.
+inline PoseWithVelocity<double>
+predictImuEndState(const PreintegratedImuSamples &pre,
+                   const PoseWithVelocity<double> &start_T_world_imu,
+                   const ImuBias<double> &start_bias,
+                   const WorldGravity<double> &gravity)
+{
+	const Vector3d d_ba = start_bias.accel_bias - pre.accel_bias_at_integration;
+	const Vector3d d_bg = start_bias.gyro_bias - pre.gyro_bias_at_integration;
+	const Vector3d d_sa = start_bias.accel_scale - pre.accel_scale_at_integration;
+
+	// The same first-order bias corrections computeImuResidual applies.
+	const Quaterniond dR = pre.Q_start_end * quat_exp_so3(Vector3d(pre.J_R_bg * d_bg));
+	const Vector3d dv = pre.delta_velocity + pre.J_v_ba * d_ba + pre.J_v_bg * d_bg + pre.J_v_sa * d_sa;
+	const Vector3d dp = pre.delta_position + pre.J_p_ba * d_ba + pre.J_p_bg * d_bg + pre.J_p_sa * d_sa;
+
+	const Vector3d g = gravity.toVector();
+	const double dt = pre.dt;
+	const Quaterniond &R = start_T_world_imu.rotation;
+
+	PoseWithVelocity<double> end = start_T_world_imu;
+	end.rotation = (R * dR).normalized();
+	end.velocity = start_T_world_imu.velocity + g * dt + R * dv;
+	end.translation = start_T_world_imu.translation + start_T_world_imu.velocity * dt + 0.5 * g * dt * dt + R * dp;
+	return end;
+}
+
 /*
  *
  * Cost functors
