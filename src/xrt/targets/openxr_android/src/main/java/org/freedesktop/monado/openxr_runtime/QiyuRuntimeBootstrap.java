@@ -156,7 +156,7 @@ public final class QiyuRuntimeBootstrap {
     public static native float nativePredictDisplayTime();
     public static native boolean nativePredictHeadPose(float predictionMs, float[] pose, long[] metadata);
     public static native boolean nativeGetControllerData(float[] values, int[] states);
-    public static native boolean nativeStartVR(long nativeWindow);
+    public static native boolean nativeStartVR(long nativeWindow, float[] trackingOffset);
     public static native boolean nativeSubmitFrame(int leftTexture, int rightTexture, float[] pose,
                                                    long[] metadata, float deltaTime);
     public static native boolean nativeEndVR();

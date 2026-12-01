@@ -27,6 +27,7 @@
 #include <android/hardware_buffer.h>
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -162,6 +163,7 @@ struct Runtime
 	int64_t fence_worker_frame_id = -1;
 	uint32_t output_width = 0;
 	uint32_t output_height = 0;
+	std::atomic<float> tracking_height_correction{0.0f};
 };
 
 Runtime g_runtime;
@@ -287,7 +289,7 @@ cache_bridge_methods(JNIEnv *env)
 	    {"nativePredictHeadPose", "(F[F[J)Z", &g_runtime.predict_head_pose_method},
 	    {"nativeGetControllerData", "([F[I)Z", &g_runtime.get_controller_data_method},
 	    {"nativeSubmitFrame", "(II[F[JF)Z", &g_runtime.submit_frame_method},
-	    {"nativeStartVR", "(J)Z", &g_runtime.start_vr_method},
+	    {"nativeStartVR", "(J[F)Z", &g_runtime.start_vr_method},
 	    {"nativeEndVR", "()Z", &g_runtime.end_vr_method},
 	    {"nativeRelease", "()Z", &g_runtime.release_method},
 	};
@@ -442,6 +444,35 @@ call_boolean_method(JNIEnv *env, jmethodID method, const char *name, jlong argum
 	                                      : env->CallStaticBooleanMethod(g_runtime.java_class, method);
 	const bool no_exception = check_jni_result(env, name);
 	return result == JNI_TRUE && no_exception;
+}
+
+bool
+call_start_vr_method(JNIEnv *env, jlong window, float *out_tracking_offset)
+{
+	jfloatArray tracking_offset = env->NewFloatArray(1);
+	if (tracking_offset == nullptr || !check_jni_result(env, "allocate Qiyu tracking offset")) {
+		if (tracking_offset != nullptr) {
+			env->DeleteLocalRef(tracking_offset);
+		}
+		return false;
+	}
+
+	const jboolean result =
+	    env->CallStaticBooleanMethod(g_runtime.java_class, g_runtime.start_vr_method, window, tracking_offset);
+	const bool no_exception = check_jni_result(env, "nativeStartVR");
+	bool success = result == JNI_TRUE && no_exception;
+	if (success) {
+		jfloat value = 0.0f;
+		env->GetFloatArrayRegion(tracking_offset, 0, 1, &value);
+		success = check_jni_result(env, "read Qiyu tracking offset") && std::isfinite(value);
+		if (success) {
+			*out_tracking_offset = value;
+		} else {
+			U_LOG_E("Qiyu returned an invalid tracking height correction");
+		}
+	}
+	env->DeleteLocalRef(tracking_offset);
+	return success;
 }
 
 bool
@@ -852,9 +883,13 @@ qiyu_worker(ANativeWindow *window)
 			    eglMakeCurrent(display, surface, surface, context) == EGL_TRUE) {
 				std::lock_guard<std::mutex> lock(g_runtime.mutex);
 				ScopedJNIEnv scoped_env(g_runtime.vm);
+				float tracking_offset = 0.0f;
 				started = scoped_env.get() != nullptr &&
-				          call_boolean_method(scoped_env.get(), g_runtime.start_vr_method,
-				                              "nativeStartVR", reinterpret_cast<jlong>(window), true);
+				          call_start_vr_method(scoped_env.get(), reinterpret_cast<jlong>(window), &tracking_offset);
+				if (started) {
+					g_runtime.tracking_height_correction.store(tracking_offset, std::memory_order_release);
+					U_LOG_I("Using Qiyu tracking height correction %.4f m in XR coordinates", tracking_offset);
+				}
 			}
 		}
 	}
@@ -1758,18 +1793,23 @@ hmd_get_pose(xrt_device *, xrt_input_name name, int64_t at_timestamp_ns, xrt_spa
 		}
 
 		head_pose_from_qiyu(pose_state.pose, out_relation->pose);
+		out_relation->pose.position.y += g_runtime.tracking_height_correction.load(std::memory_order_acquire);
 		static uint64_t last_pose_lookup_log_ns = 0;
 		const uint64_t now_log_ns = os_monotonic_get_ns();
 		if (now_log_ns - last_pose_lookup_log_ns >= 250000000) {
 			const qiyu_Quaternion &raw = pose_state.pose.rotation;
 			const xrt_quat &converted = out_relation->pose.orientation;
 			U_LOG_W("Qiyu pose target=%lld source=%s pred_ms=%.3f snapshot_delta_ns=%lld pose_ns=%llu "
-			        "fetch_ns=%llu expected_ns=%llu raw_q=(%.5f,%.5f,%.5f,%.5f) xr_q=(%.5f,%.5f,%.5f,%.5f)",
+			        "fetch_ns=%llu expected_ns=%llu raw_p=(%.3f,%.3f,%.3f) xr_p=(%.3f,%.3f,%.3f) "
+			        "height_correction=%.3f raw_q=(%.5f,%.5f,%.5f,%.5f) xr_q=(%.5f,%.5f,%.5f,%.5f)",
 			        static_cast<long long>(at_timestamp_ns), used_snapshot ? "snapshot" : pose_source, prediction_ms,
 			        static_cast<long long>(selected_delta_ns),
 			        static_cast<unsigned long long>(pose_state.poseTimeStampNs),
 			        static_cast<unsigned long long>(pose_state.poseFetchTimeNs),
-			        static_cast<unsigned long long>(pose_state.expectedDisplayTimeNs), raw.x, raw.y, raw.z, raw.w,
+			        static_cast<unsigned long long>(pose_state.expectedDisplayTimeNs), pose_state.pose.position.x,
+			        pose_state.pose.position.y, pose_state.pose.position.z, out_relation->pose.position.x,
+			        out_relation->pose.position.y, out_relation->pose.position.z,
+			        g_runtime.tracking_height_correction.load(std::memory_order_relaxed), raw.x, raw.y, raw.z, raw.w,
 			        converted.x, converted.y, converted.z, converted.w);
 			last_pose_lookup_log_ns = now_log_ns;
 		}
@@ -1856,6 +1896,7 @@ controller_get_pose(xrt_device *xdev, xrt_input_name name, int64_t, xrt_space_re
 	pose.position = controller->data.position;
 	pose.rotation = controller->data.rotation;
 	pose_from_qiyu(pose, out_relation->pose);
+	out_relation->pose.position.y += g_runtime.tracking_height_correction.load(std::memory_order_acquire);
 	out_relation->linear_velocity = {controller->data.velocity.x, controller->data.velocity.y,
 	                                 controller->data.velocity.z};
 	out_relation->angular_velocity = {controller->data.angVelocity.x, controller->data.angVelocity.y,
@@ -1887,6 +1928,7 @@ driver_start_vr_locked(ANativeWindow *window)
 	g_runtime.stop_requested = false;
 	g_runtime.start_complete = false;
 	g_runtime.start_succeeded = false;
+	g_runtime.tracking_height_correction.store(0.0f, std::memory_order_release);
 	g_runtime.submit_worker_exited = false;
 	g_runtime.fence_worker_exited = true;
 	g_runtime.first_frame_submitted = false;

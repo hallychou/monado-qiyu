@@ -5,8 +5,9 @@
 
 #include <android/log.h>
 
-#include <chrono>
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <dlfcn.h>
 #include <stdint.h>
 #include <string.h>
@@ -27,6 +28,7 @@ struct QiyuApi
 	decltype(&qiyu_GetDeviceInfo) get_device_info = nullptr;
 	decltype(&qiyu_PredictDisplayTime) predict_display_time = nullptr;
 	decltype(&qiyu_PredictHeadPose) predict_head_pose = nullptr;
+	decltype(&qiyu_GetViewMatrix) get_view_matrix = nullptr;
 	decltype(&qiyu_SubmitFrame) submit_frame = nullptr;
 	decltype(&qiyu_Update) update = nullptr;
 	decltype(&qiyu_IsControllerInit) is_controller_init = nullptr;
@@ -68,6 +70,7 @@ load_qiyu_api()
 	       load_symbol(g_api.api_library, "qiyu_GetDeviceInfo", &g_api.get_device_info) &&
 	       load_symbol(g_api.api_library, "qiyu_PredictDisplayTime", &g_api.predict_display_time) &&
 	       load_symbol(g_api.api_library, "qiyu_PredictHeadPose", &g_api.predict_head_pose) &&
+	       load_symbol(g_api.api_library, "qiyu_GetViewMatrix", &g_api.get_view_matrix) &&
 	       load_symbol(g_api.api_library, "qiyu_SubmitFrame", &g_api.submit_frame) &&
 	       load_symbol(g_api.api_library, "qiyu_Update", &g_api.update) &&
 	       load_symbol(g_api.api_library, "qiyu_IsControllerInit", &g_api.is_controller_init) &&
@@ -141,7 +144,7 @@ native_initialize(JNIEnv *env, jclass, jobject activity)
 		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Could not retain the Activity for Qiyu SDK");
 		return JNI_FALSE;
 	}
-	if (!g_api.init(activity_global, vm, qiyu_GraphicsApi::GA_OpenGLES, qiyu_TrackingOriginMode::TM_Device, false)) {
+	if (!g_api.init(activity_global, vm, qiyu_GraphicsApi::GA_OpenGLES, qiyu_TrackingOriginMode::TM_Ground, false)) {
 		env->DeleteGlobalRef(activity_global);
 		return JNI_FALSE;
 	}
@@ -229,16 +232,46 @@ native_get_controller_data(JNIEnv *env, jclass, jfloatArray values, jintArray st
 }
 
 jboolean
-native_start_vr(JNIEnv *, jclass, jlong window)
+native_start_vr(JNIEnv *env, jclass, jlong window, jfloatArray tracking_offset)
 {
 	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_StartVR enter: window_valid=%d", window != 0);
-	if (window == 0) {
+	if (window == 0 || tracking_offset == nullptr || env->GetArrayLength(tracking_offset) < 1) {
 		__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_StartVR return: false");
 		return JNI_FALSE;
 	}
-	const bool started = g_api.start_vr(reinterpret_cast<ANativeWindow *>(window), PL_Medium, PL_Medium);
-	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_StartVR return: %s", started ? "true" : "false");
-	return started ? JNI_TRUE : JNI_FALSE;
+	if (!g_api.start_vr(reinterpret_cast<ANativeWindow *>(window), PL_Medium, PL_Medium)) {
+		__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_StartVR return: false");
+		return JNI_FALSE;
+	}
+
+	const qiyu_HeadPoseState pose_state = g_api.predict_head_pose(0.0f);
+	qiyu_Matrix4 left_view{};
+	qiyu_Matrix4 right_view{};
+	const qiyu_Quaternion identity_rotation{0.0f, 0.0f, 0.0f, 1.0f};
+	float qiyu_tracking_offset = 0.0f;
+	if (!g_api.get_view_matrix(left_view, right_view, qiyu_tracking_offset, pose_state, identity_rotation,
+	                           identity_rotation) ||
+	    !std::isfinite(qiyu_tracking_offset)) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge",
+		                    "qiyu_GetViewMatrix failed or returned invalid tracking offset: %.4f",
+		                    qiyu_tracking_offset);
+		g_api.end_vr();
+		__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_StartVR return: false");
+		return JNI_FALSE;
+	}
+
+	const float xr_tracking_offset = -qiyu_tracking_offset;
+	env->SetFloatArrayRegion(tracking_offset, 0, 1, &xr_tracking_offset);
+	if (env->ExceptionCheck()) {
+		g_api.end_vr();
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Could not return the Qiyu tracking offset to Monado");
+		return JNI_FALSE;
+	}
+	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge",
+	                    "qiyu_GetViewMatrix tracking offset: qiyu=%.4f m xr=%.4f m", qiyu_tracking_offset,
+	                    xr_tracking_offset);
+	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_StartVR return: true");
+	return JNI_TRUE;
 }
 
 jboolean
@@ -391,7 +424,7 @@ JNI_OnLoad(JavaVM *vm, void *)
 	     reinterpret_cast<void *>(native_predict_head_pose)},
 	    {const_cast<char *>("nativeGetControllerData"), const_cast<char *>("([F[I)Z"),
 	     reinterpret_cast<void *>(native_get_controller_data)},
-	    {const_cast<char *>("nativeStartVR"), const_cast<char *>("(J)Z"),
+	    {const_cast<char *>("nativeStartVR"), const_cast<char *>("(J[F)Z"),
 	     reinterpret_cast<void *>(native_start_vr)},
 	    {const_cast<char *>("nativeSubmitFrame"), const_cast<char *>("(II[F[JF)Z"),
 	     reinterpret_cast<void *>(native_submit_frame)},
