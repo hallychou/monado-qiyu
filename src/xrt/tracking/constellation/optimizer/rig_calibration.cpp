@@ -263,7 +263,6 @@ computeCameraObservationResiduals(const camera_model &params,
  *
  */
 
-
 //! Camera observation with a fixed-pose camera.
 struct FixedCameraObservationCostFunctor
 {
@@ -1011,6 +1010,69 @@ unpackResult(t_constellation_device_id_t device_id,
 	}
 
 	return result;
+}
+
+void
+fixupResultAnchorDrift(CalibrationResult &result)
+{
+	// Check if this solve had a fixed origin.
+	for (const auto &camera : result.cameras) {
+		if (!camera.optimized) {
+			// There was a fixed camera, so we have a world origin already.
+			return;
+		}
+	}
+
+	const CameraCalibration *anchor = nullptr;
+	for (const auto &camera : result.cameras) {
+		if (camera.is_2dof) {
+			anchor = &camera;
+			break;
+		}
+	}
+
+	if (anchor == nullptr) {
+		return;
+	}
+
+	/*
+	 * World yaw is a free gauge (gravity only pins Y), so turn the whole
+	 * solution until the anchor faces world +Z.
+	 */
+	const Quaterniond Q_world_anchor = map_quat(anchor->Tcv_world_cam.orientation).cast<double>().normalized();
+	const Vector3d V_world_anchor_forward = Q_world_anchor * Vector3d::UnitZ();
+	const Vector3d V_world_anchor_right = Q_world_anchor * Vector3d::UnitX();
+
+	/*
+	 * Heading is the optical axis on the floor; within ~6 deg of vertical use
+	 * right x down = (-x.z, 0, x.x) instead, which agrees for a pitched camera.
+	 */
+	constexpr double kMinForwardHorizontal = 0.1;
+
+	Vector2<double> heading(V_world_anchor_forward.x(), V_world_anchor_forward.z());
+	if (heading.norm() < kMinForwardHorizontal) {
+		heading = Vector2<double>(-V_world_anchor_right.z(), V_world_anchor_right.x());
+	}
+
+	// Ry(θ) adds θ to a heading ψ = atan2(x, z), so θ = -ψ lands on +Z.
+	const double yaw = -std::atan2(heading.x(), heading.y());
+
+	// About the origin, where the anchor is pinned; gravity stays on Y.
+	xrt_pose correction = XRT_POSE_IDENTITY;
+	map_quat(correction.orientation) = Quaterniond(Eigen::AngleAxisd(yaw, Vector3d::UnitY())).cast<float>();
+
+	for (auto &camera : result.cameras) {
+		// Fixed cameras define the world; never alongside a 2dof one anyway.
+		if (!camera.optimized && !camera.is_2dof) {
+			continue;
+		}
+		math_pose_transform(&correction, &camera.Tcv_world_cam, &camera.Tcv_world_cam);
+	}
+
+	for (auto &keyframe : result.keyframes) {
+		math_pose_transform(&correction, &keyframe.Tcv_world_device, &keyframe.Tcv_world_device);
+		math_quat_rotate_vec3(&correction.orientation, &keyframe.velocity_m_s, &keyframe.velocity_m_s);
+	}
 }
 
 }; // namespace
@@ -1800,6 +1862,8 @@ RigCalibration::solveWithCameraTimeOffset(t_constellation_device_id_t device_id,
 	 */
 	out_result.imu_fitness = evaluateFactorFitness(problem, f.imu_residual_blocks);
 	out_result.camera_fitness = evaluateFactorFitness(problem, f.camera_residual_blocks);
+
+	fixupResultAnchorDrift(out_result);
 
 	return true;
 }
