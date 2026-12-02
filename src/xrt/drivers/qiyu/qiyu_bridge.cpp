@@ -33,6 +33,7 @@ struct QiyuApi
 	decltype(&qiyu_Update) update = nullptr;
 	decltype(&qiyu_IsControllerInit) is_controller_init = nullptr;
 	decltype(&qiyu_GetControllerData) get_controller_data = nullptr;
+	decltype(&qiyu_StartControllerVibration) start_controller_vibration = nullptr;
 };
 
 QiyuApi g_api;
@@ -74,7 +75,8 @@ load_qiyu_api()
 	       load_symbol(g_api.api_library, "qiyu_SubmitFrame", &g_api.submit_frame) &&
 	       load_symbol(g_api.api_library, "qiyu_Update", &g_api.update) &&
 	       load_symbol(g_api.api_library, "qiyu_IsControllerInit", &g_api.is_controller_init) &&
-	       load_symbol(g_api.api_library, "qiyu_GetControllerData", &g_api.get_controller_data);
+	       load_symbol(g_api.api_library, "qiyu_GetControllerData", &g_api.get_controller_data) &&
+	       load_symbol(g_api.api_library, "qiyu_StartControllerVibration", &g_api.start_controller_vibration);
 }
 
 bool
@@ -229,6 +231,21 @@ native_get_controller_data(JNIEnv *env, jclass, jfloatArray values, jintArray st
 	env->SetFloatArrayRegion(values, 0, 34, pose_values);
 	env->SetIntArrayRegion(states, 0, 6, state_values);
 	return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
+}
+
+jboolean
+native_start_controller_vibration(JNIEnv *, jclass, jint controller_mask, jfloat amplitude, jfloat duration)
+{
+	if (g_api.start_controller_vibration == nullptr || !std::isfinite(amplitude) || !std::isfinite(duration) ||
+	    amplitude < 0.0f || amplitude > 1.0f || duration < 0.0f || duration > 4.0f) {
+		return JNI_FALSE;
+	}
+	const auto mask = static_cast<qiyu_ControllerMask>(controller_mask);
+	if (mask != qiyu_ControllerMask::CM_Left && mask != qiyu_ControllerMask::CM_Right) {
+		return JNI_FALSE;
+	}
+	g_api.start_controller_vibration(mask, amplitude, duration);
+	return JNI_TRUE;
 }
 
 jboolean
@@ -424,6 +441,8 @@ JNI_OnLoad(JavaVM *vm, void *)
 	     reinterpret_cast<void *>(native_predict_head_pose)},
 	    {const_cast<char *>("nativeGetControllerData"), const_cast<char *>("([F[I)Z"),
 	     reinterpret_cast<void *>(native_get_controller_data)},
+	    {const_cast<char *>("nativeStartControllerVibration"), const_cast<char *>("(IFF)Z"),
+	     reinterpret_cast<void *>(native_start_controller_vibration)},
 	    {const_cast<char *>("nativeStartVR"), const_cast<char *>("(J[F)Z"),
 	     reinterpret_cast<void *>(native_start_vr)},
 	    {const_cast<char *>("nativeSubmitFrame"), const_cast<char *>("(II[F[JF)Z"),

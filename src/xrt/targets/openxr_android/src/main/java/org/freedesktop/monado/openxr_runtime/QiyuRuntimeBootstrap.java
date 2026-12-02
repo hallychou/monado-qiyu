@@ -17,6 +17,7 @@ import java.util.List;
 public final class QiyuRuntimeBootstrap {
     private static boolean bridgeLoaded;
     private static boolean dexInjected;
+    private static volatile Activity qiyuActivity;
 
     private QiyuRuntimeBootstrap() {}
 
@@ -45,6 +46,7 @@ public final class QiyuRuntimeBootstrap {
 
     public static synchronized boolean initializeQiyuSdkFromClient(
             Activity activity, String runtimeNativeLibraryDir) {
+        qiyuActivity = activity;
         if (!bridgeLoaded) {
             System.load(new File(runtimeNativeLibraryDir, "libashreader.so").getAbsolutePath());
             System.load(new File(runtimeNativeLibraryDir, "libsxrapi.so").getAbsolutePath());
@@ -59,6 +61,15 @@ public final class QiyuRuntimeBootstrap {
             throw new IllegalStateException("Qiyu SXR Java API is unavailable", e);
         }
         return nativeInitializeQiyuSdk(activity);
+    }
+
+    public static boolean startControllerVibrationOnUiThread(int controllerMask, float amplitude, float duration) {
+        Activity activity = qiyuActivity;
+        if (activity == null) {
+            return false;
+        }
+        activity.runOnUiThread(() -> nativeStartControllerVibration(controllerMask, amplitude, duration));
+        return true;
     }
 
     private static void copyRuntimeNativeLibraries(String sourceDirectory, File destinationDirectory)
@@ -156,6 +167,7 @@ public final class QiyuRuntimeBootstrap {
     public static native float nativePredictDisplayTime();
     public static native boolean nativePredictHeadPose(float predictionMs, float[] pose, long[] metadata);
     public static native boolean nativeGetControllerData(float[] values, int[] states);
+    public static native boolean nativeStartControllerVibration(int controllerMask, float amplitude, float duration);
     public static native boolean nativeStartVR(long nativeWindow, float[] trackingOffset);
     public static native boolean nativeSubmitFrame(int leftTexture, int rightTexture, float[] pose,
                                                    long[] metadata, float deltaTime);

@@ -26,6 +26,7 @@
 #include <EGL/eglext.h>
 #include <android/hardware_buffer.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -112,6 +113,7 @@ struct Runtime
 	jmethodID get_device_info_method = nullptr;
 	jmethodID predict_head_pose_method = nullptr;
 	jmethodID get_controller_data_method = nullptr;
+	jmethodID start_controller_vibration_method = nullptr;
 	jmethodID submit_frame_method = nullptr;
 	jmethodID start_vr_method = nullptr;
 	jmethodID end_vr_method = nullptr;
@@ -288,6 +290,7 @@ cache_bridge_methods(JNIEnv *env)
 	    {"nativeGetDeviceInfo", "([I[F)Z", &g_runtime.get_device_info_method},
 	    {"nativePredictHeadPose", "(F[F[J)Z", &g_runtime.predict_head_pose_method},
 	    {"nativeGetControllerData", "([F[I)Z", &g_runtime.get_controller_data_method},
+	    {"startControllerVibrationOnUiThread", "(IFF)Z", &g_runtime.start_controller_vibration_method},
 	    {"nativeSubmitFrame", "(II[F[JF)Z", &g_runtime.submit_frame_method},
 	    {"nativeStartVR", "(J[F)Z", &g_runtime.start_vr_method},
 	    {"nativeEndVR", "()Z", &g_runtime.end_vr_method},
@@ -435,6 +438,22 @@ get_controller_data(JNIEnv *env, qiyu_ControllerData *left, qiyu_ControllerData 
 	env->DeleteLocalRef(values);
 	env->DeleteLocalRef(states);
 	return success;
+}
+
+bool
+start_controller_vibration(qiyu_ControllerMask controller_mask, float amplitude, float duration)
+{
+	std::lock_guard<std::mutex> lock(g_runtime.mutex);
+	ScopedJNIEnv scoped_env(g_runtime.vm);
+	JNIEnv *env = scoped_env.get();
+	if (env == nullptr || g_runtime.java_class == nullptr ||
+	    g_runtime.start_controller_vibration_method == nullptr) {
+		return false;
+	}
+	const jboolean result = env->CallStaticBooleanMethod(g_runtime.java_class,
+	                                                    g_runtime.start_controller_vibration_method,
+	                                                    static_cast<jint>(controller_mask), amplitude, duration);
+	return result == JNI_TRUE && check_jni_result(env, "startControllerVibrationOnUiThread");
 }
 
 bool
@@ -1880,6 +1899,24 @@ controller_update_inputs(xrt_device *xdev)
 }
 
 xrt_result_t
+controller_set_output(xrt_device *xdev, xrt_output_name name, const xrt_output_value *value)
+{
+	auto *controller = reinterpret_cast<QiyuController *>(xdev);
+	if (name != XRT_OUTPUT_NAME_TOUCH_HAPTIC || value->type != XRT_OUTPUT_VALUE_TYPE_VIBRATION) {
+		return XRT_ERROR_OUTPUT_UNSUPPORTED;
+	}
+	if (!std::isfinite(value->vibration.amplitude)) {
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+	const float amplitude = std::clamp(value->vibration.amplitude, 0.0f, 1.0f);
+	const float requested_duration =
+	    value->vibration.duration_ns > 0 ? static_cast<float>(value->vibration.duration_ns) / 1.0e9f : 0.1f;
+	const float duration = std::clamp(requested_duration, 0.0f, 4.0f);
+	const auto mask = controller->left ? qiyu_ControllerMask::CM_Left : qiyu_ControllerMask::CM_Right;
+	return start_controller_vibration(mask, amplitude, duration) ? XRT_SUCCESS : XRT_ERROR_OUTPUT_UNSUPPORTED;
+}
+
+xrt_result_t
 controller_get_pose(xrt_device *xdev, xrt_input_name name, int64_t, xrt_space_relation *out_relation)
 {
 	auto *controller = reinterpret_cast<QiyuController *>(xdev);
@@ -2309,18 +2346,20 @@ qiyu_controller_create(bool left, xrt_tracking_origin *origin)
 	    XRT_INPUT_TOUCH_TRIGGER_TOUCH, XRT_INPUT_TOUCH_TRIGGER_VALUE, XRT_INPUT_TOUCH_THUMBSTICK_CLICK,
 	    XRT_INPUT_TOUCH_THUMBSTICK,    XRT_INPUT_TOUCH_GRIP_POSE,     XRT_INPUT_TOUCH_AIM_POSE};
 	auto *controller = U_DEVICE_ALLOCATE(QiyuController, U_DEVICE_ALLOC_TRACKING_NONE,
-	                                     sizeof(left_inputs) / sizeof(left_inputs[0]), 0);
+	                                     sizeof(left_inputs) / sizeof(left_inputs[0]), 1);
 	controller->base.name = XRT_DEVICE_TOUCH_CONTROLLER;
 	controller->base.device_type =
 	    left ? XRT_DEVICE_TYPE_LEFT_HAND_CONTROLLER : XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER;
 	controller->base.destroy = controller_destroy;
 	controller->base.update_inputs = controller_update_inputs;
+	controller->base.set_output = controller_set_output;
 	controller->base.get_tracked_pose = controller_get_pose;
 	controller->base.tracking_origin = origin;
 	controller->left = left;
 	for (uint32_t i = 0; i < controller->base.input_count; ++i) {
 		controller->base.inputs[i].name = left ? left_inputs[i] : right_inputs[i];
 	}
+	controller->base.outputs[0].name = XRT_OUTPUT_NAME_TOUCH_HAPTIC;
 	std::snprintf(controller->base.str, XRT_DEVICE_NAME_LEN, "Qiyu %s Controller", left ? "Left" : "Right");
 	std::snprintf(controller->base.serial, XRT_DEVICE_NAME_LEN, "Qiyu %s", left ? "Left" : "Right");
 	{
