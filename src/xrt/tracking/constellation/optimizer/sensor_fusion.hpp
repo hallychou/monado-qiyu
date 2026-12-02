@@ -49,16 +49,6 @@ using namespace xrt::tracking::constellation::optimizer;
 //! How many keyframes to keep in our sliding window.
 static constexpr uint32_t kSlidingWindowSize = 3;
 
-//! The number of IMU samples to keep in our ring buffer
-static constexpr uint32_t kImuBufferSize = 5000;
-
-/*!
- * The most IMU samples we ever expect to find between two keyframes. At a 1KHz IMU and a keyframe every few tens of
- * milliseconds the real count is well under a hundred, so this is generous headroom rather than a tight bound. Sizing
- * the staging buffer off this instead of `kImuBufferSize` keeps it small enough to sit on the stack.
- */
-static constexpr uint32_t kMaxImuSamplesPerKeyframe = 512;
-
 /*!
  * How many newer keyframes have to pile up before a keyframe gets sealed and marginalized.
  */
@@ -288,7 +278,7 @@ public: // Fields
 
 	/*!
 	 * The total number of IMU samples ever pushed for this device. Absolute sample `n` lives in ring slot
-	 * `n % kImuBufferSize`, so this is both the write pointer and the count of samples that have ever been
+	 * `n % size`, so this is both the write pointer and the count of samples that have ever been
 	 * written. Incrementing forever means there's no wraparound behaviour to worry about when the reader gets
 	 * lapped by the writer.
 	 *
@@ -301,8 +291,9 @@ public: // Fields
 
 	std::atomic<timepoint_ns> latest_imu_ts_ns;
 
-	//! The buffered IMU samples, indexed by absolute sample index modulo `kImuBufferSize`.
-	std::array<RingImuSample, kImuBufferSize> imu_samples;
+	//! The buffered IMU samples, indexed by absolute sample index modulo `.size()`.
+	std::vector<RingImuSample> imu_samples;
+	ExclusiveScratchBuffer<xrt_imu_sample> scratch_imu_samples;
 
 public: // Methods
 	Device(t_constellation_device_id_t id,

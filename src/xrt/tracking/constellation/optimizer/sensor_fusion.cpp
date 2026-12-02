@@ -189,18 +189,18 @@ tryCollectImuSamplesForRange(Device &device,
 
 	/*
 	 * Absolute index of the oldest sample the ring can still be trusted to hold. The next write, `write_count`, may
-	 * already be overwriting absolute index `write_count - kImuBufferSize`, so a full ring holds one less than its
-	 * size. Before the ring has filled for the first time this is 0, so we never read a slot that has not been
+	 * already be overwriting absolute index `write_count - imu_samples.size()`, so a full ring holds one less than
+	 * its size. Before the ring has filled for the first time this is 0, so we never read a slot that has not been
 	 * written yet and the buffer needs no zero-initialization.
 	 */
-	const uint64_t oldest = write_count - std::min<uint64_t>(write_count, kImuBufferSize - 1);
+	const uint64_t oldest = write_count - std::min<uint64_t>(write_count, device.imu_samples.size() - 1);
 
 	// The lowest absolute index we actually dereference, used to bound the lap check below.
 	uint64_t lowest_read = write_count;
 
 	const auto slot_at = [&](uint64_t abs) -> const RingImuSample & {
 		lowest_read = std::min(lowest_read, abs);
-		return device.imu_samples[abs % kImuBufferSize];
+		return device.imu_samples[abs % device.imu_samples.size()];
 	};
 
 	/*
@@ -252,14 +252,14 @@ tryCollectImuSamplesForRange(Device &device,
 	/*
 	 * The IMU thread writes slots without waiting for us, so anything read above may have been overwritten
 	 * underneath us, possibly even a torn read, where some field are from a newer sample, since a sample is wider
-	 * than a single store. Write `n` overwrites absolute index `n - kImuBufferSize`, and it starts once count `n`
-	 * has been published, so a count of `lowest_read + kImuBufferSize` already means the oldest index we touched
-	 * may have been overwritten. Then what we collected is garbage and has to be thrown away rather than fed to the
-	 * optimizer.
+	 * than a single store. Write `n` overwrites absolute index `n - imu_samples.size()`, and it starts once count
+	 * `n` has been published, so a count of `lowest_read + imu_samples.size()` already means the oldest index we
+	 * touched may have been overwritten. Then what we collected is garbage and has to be thrown away rather than
+	 * fed to the optimizer.
 	 */
 	std::atomic_thread_fence(std::memory_order_acquire);
 	const uint64_t write_count_after = device.imu_write_count.load(std::memory_order_relaxed);
-	if (write_count_after >= lowest_read + kImuBufferSize) {
+	if (write_count_after >= lowest_read + device.imu_samples.size()) {
 		return ImuCollectResult::Lapped;
 	}
 
@@ -2404,8 +2404,24 @@ Device::Device(t_constellation_device_id_t id,
       imu_relation_history(),                 //
       stored_imu_calibration(),               //
       imu_write_count(0),                     //
-      imu_samples()                           //
+      imu_samples(),                          //
+      scratch_imu_samples(0)                  //
 {
+	// We need this field set.
+	assert(sensor_calibration.nominal_sample_interval_ns > 0);
+
+	const size_t imu_samples_for_max_interval =
+	    (kMaxTimeBetweenKeyframesSeconds * U_TIME_1S_IN_NS) / sensor_calibration.nominal_sample_interval_ns;
+
+	assert(imu_samples_for_max_interval > 0); // ensure that it isn't too long
+
+	//! @note If we ever increase the keyframe window, this needs to be scaled to how wide that window is.
+	const size_t full_buffer_size = imu_samples_for_max_interval * 2.5;
+	const size_t scratch_buffer_size = imu_samples_for_max_interval * 1.1;
+
+	this->imu_samples = std::vector<RingImuSample>(full_buffer_size); // safe big buffer
+	this->scratch_imu_samples = {scratch_buffer_size};                // small buffer
+
 	this->resetLocked();
 }
 
@@ -2930,7 +2946,7 @@ SensorFusion::pushImuSample(const xrt_imu_sample &xr_sample)
 	 */
 	std::atomic_thread_fence(std::memory_order_release);
 
-	this->device.imu_samples[count % kImuBufferSize].store(cv_sample);
+	this->device.imu_samples[count % this->device.imu_samples.size()].store(cv_sample);
 
 	/*
 	 * Release, so that a reader acquiring the new count is guaranteed to see the slot we just filled and
@@ -3083,7 +3099,7 @@ SensorFusion::preintegrateDeviceLocked(bool &work_remaining)
 
 		assert(end_keyframe.timestamp_ns > start_keyframe->timestamp_ns);
 
-		std::array<xrt_imu_sample, kMaxImuSamplesPerKeyframe> samples_buf;
+		auto samples_buf = this->device.scratch_imu_samples.lock();
 		uint32_t num_samples = 0;
 		xrt_imu_sample first_after;
 
@@ -3108,9 +3124,10 @@ SensorFusion::preintegrateDeviceLocked(bool &work_remaining)
 
 		case ImuCollectResult::Overflow:
 			SF_WARN(this,
-			        "More than %u IMU samples between keyframes at %" PRIi64 " and %" PRIi64
+			        "More than %zu IMU samples between keyframes at %" PRIi64 " and %" PRIi64
 			        ", leaving the interval unconstrained.",
-			        kMaxImuSamplesPerKeyframe, start_keyframe->timestamp_ns, end_keyframe.timestamp_ns);
+			        this->device.scratch_imu_samples.size(), start_keyframe->timestamp_ns,
+			        end_keyframe.timestamp_ns);
 
 			/*
 			 * Retrying cannot help, since the range only ever grows. Make the interval explicitly
@@ -3180,7 +3197,7 @@ SensorFusion::reckonToLatestImu(DeviceSolveState &inout_solve)
 		return true;
 	}
 
-	std::array<xrt_imu_sample, kImuBufferSize> samples_buf;
+	auto samples_buf = device.scratch_imu_samples.lock();
 	uint32_t num_samples = 0;
 	xrt_imu_sample out_first_after;
 	const auto result = collectImuSamplesForRange( //

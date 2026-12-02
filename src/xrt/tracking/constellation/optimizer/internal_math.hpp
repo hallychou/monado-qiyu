@@ -26,9 +26,12 @@
 #include "pose_optimize.hpp"
 #include "math.hpp"
 
+#include <cassert>
 #include <ceres/crs_matrix.h>
-#include <cstring>
 #include <cmath>
+#include <cstring>
+#include <span>
+#include <vector>
 
 
 namespace xrt::tracking::constellation::optimizer {
@@ -194,6 +197,72 @@ public: // Methods
 	{
 		this->seeded = false;
 		this->anchored = false;
+	}
+};
+
+//! Tiny helper to provide safety-checked exclusive access to a scratch buffer.
+template <typename T> struct ExclusiveScratchBuffer
+{
+private: // Fields
+	bool locked;
+	std::vector<T> buf;
+
+public: // Methods
+	//! A single usage of an exclusive scratch buffer, with RAII to unlock
+	struct Usage
+	{
+		ExclusiveScratchBuffer &owner;
+		std::span<T> buf;
+
+		Usage(const Usage &) = delete;
+		Usage &
+		operator=(const Usage &) = delete;
+
+		Usage(ExclusiveScratchBuffer &owner) : owner(owner), buf(owner.buf)
+		{
+			this->owner.locked = true;
+		}
+
+		~Usage()
+		{
+			this->owner.locked = false;
+		}
+
+		T *
+		data()
+		{
+			return this->buf.data();
+		}
+
+		operator std::span<T>()
+		{
+			return this->buf;
+		}
+
+		T &
+		operator[](size_t i)
+		{
+			return this->buf[i];
+		}
+	};
+
+	ExclusiveScratchBuffer(size_t n) : locked(false), buf()
+	{
+		this->buf.resize(n);
+	}
+
+	size_t
+	size() const
+	{
+		return this->buf.size();
+	}
+
+	Usage
+	lock()
+	{
+		assert(!this->locked);
+
+		return {*this};
 	}
 };
 

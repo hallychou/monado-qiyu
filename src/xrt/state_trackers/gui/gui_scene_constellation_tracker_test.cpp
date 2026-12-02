@@ -156,6 +156,8 @@ public: // Methods
 			    .imu_sink = nullptr,
 			    .imu_calibration = {},
 			};
+			// safe value to not trip assert, no imu samples are even pushed
+			device_params.imu_calibration.nominal_sample_interval_ns = U_TIME_1MS_IN_NS;
 
 			this->tracker->addDevice(&device_params, &stub_device);
 		}
