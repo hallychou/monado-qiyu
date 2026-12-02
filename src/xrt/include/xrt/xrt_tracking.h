@@ -211,6 +211,14 @@ struct xrt_imu_sensor_calibration
  */
 struct xrt_imu_noise_calibration
 {
+	/*!
+	 * The nominal interval between samples, in host time.
+	 *
+	 * This should only be used for sizing data buffers, so if you don't know for sure,
+	 * err on the side of using a high-end rate/low-end interval.
+	 */
+	int64_t nominal_sample_interval_ns;
+
 	//! Gyroscope calibration, in rad/s.
 	struct xrt_imu_sensor_calibration gyro;
 	//! Accelerometer calibration, in m/s^2.

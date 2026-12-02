@@ -1588,6 +1588,7 @@ rift_hmd_frame_timestamp_callback(void *user_data,             //
  * IMU noise model of the CV1 headset.
  */
 static const struct xrt_imu_noise_calibration RIFT_CV1_IMU_CALIBRATION = {
+    .nominal_sample_interval_ns = U_TIME_1MS_IN_NS,
     .gyro =
         {
             // 0.01 rad/s per sample

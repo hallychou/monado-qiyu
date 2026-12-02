@@ -11,6 +11,8 @@
 
 #include "xrt/xrt_tracking.h"
 
+#include "util/u_time.h"
+
 #include "tracking/t_constellation.h"
 
 #include "math/m_api.h"
@@ -41,8 +43,12 @@ static struct xrt_vec3 T_led_imu_right = {
 
 /*!
  * IMU noise model for the PS VR2 controllers.
+ *
+ * @todo: Set the IMU rate programmatically based on what setting we've used.
  */
 static const struct xrt_imu_noise_calibration PSSENSE_IMU_CALIBRATION = {
+    // .nominal_sample_interval_ns = 7500000, // 7_500_000 = 133.333hz (standard PC rate)
+    .nominal_sample_interval_ns = U_TIME_1S_IN_NS / 800, // 800hz is the highest rate in non-active mode
     .gyro =
         {
             // 3e-4 (rad/s)^2 per sample
