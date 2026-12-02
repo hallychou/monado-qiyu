@@ -22,6 +22,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unistd.h>
 
 using wrap::android::content::Context;
 using wrap::android::content::pm::ApplicationInfo;
@@ -112,6 +113,19 @@ getRuntimeNativeLibraryDir()
 		return {};
 	}
 	return path.substr(0, separator);
+}
+
+static bool
+runtimeLibraryIsLoaderNamed()
+{
+	Dl_info info{};
+	if (!dladdr((void *)&getRuntimeSourceDir, &info)) {
+		return false;
+	}
+
+	const std::string path = info.dli_fname;
+	const size_t separator = path.find_last_of('/');
+	return path.substr(separator == std::string::npos ? 0 : separator + 1) == "libopenxr_loader.so";
 }
 
 ApplicationInfo
@@ -223,14 +237,81 @@ loadClassFromApk(jobject application_context, const char *apk_path, const char *
 	return loadClassFromApkWithNativePath(application_context, apk_path, clazz_name, "");
 }
 
-wrap::java::lang::Class
-loadClassFromRuntimeApk(jobject application_context, const char *clazz_name)
+static ApplicationInfo
+getRuntimeAppInfoForClass(jobject application_context, const char *clazz_name)
 {
-	if (!application_context) {
-		U_LOG_E("Could not load class %s, invalid context", clazz_name);
-		return {};
+	// When repackaged as libopenxr_loader.so, dladdr points at the client APK instead.
+	const bool needs_qiyu_sdk =
+	    strcmp(clazz_name, "org.freedesktop.monado.openxr_runtime.QiyuRuntimeBootstrap") == 0;
+	try {
+		auto context = Context{application_context};
+		if (context.isNull()) {
+			U_LOG_E("Could not find runtime package for %s: application context is null", clazz_name);
+			return {};
+		}
+		auto package_manager = PackageManager{context.getPackageManager()};
+		if (package_manager.isNull()) {
+			U_LOG_E("Could not find runtime package for %s: package manager is null", clazz_name);
+			return {};
+		}
+		auto intent = wrap::android::content::Intent::construct(kIntentAction);
+		auto resolutions = package_manager.queryIntentServices(
+		    intent, PackageManager::GET_META_DATA | PackageManager::GET_SHARED_LIBRARY_FILES);
+		if (resolutions.isNull() || resolutions.size() == 0) {
+			U_LOG_E("Could not find runtime package for %s: no OpenXR runtime services are visible", clazz_name);
+			return {};
+		}
+
+		for (int32_t i = 0; i < resolutions.size(); ++i) {
+			wrap::android::content::pm::ResolveInfo resolution{resolutions.get(i)};
+			auto service = resolution.getServiceInfo();
+			if (service.isNull()) {
+				continue;
+			}
+			auto app_info = service.getApplicationInfo();
+			if (app_info.isNull()) {
+				continue;
+			}
+			auto clazz = loadClassFromPackage(app_info, application_context, clazz_name);
+			if (clazz.isNull()) {
+				continue;
+			}
+			if (needs_qiyu_sdk) {
+				const std::string native_library_dir = app_info.getNativeLibraryDir();
+				const char *qiyu_libraries[] = {
+				    "libqiyu_bridge.so",
+				    "libqiyuapi.so",
+				    "libqiyivrsdkcore.so",
+				    "libsxrapi.so",
+				    "libashreader.so",
+				};
+				bool has_qiyu_sdk = !native_library_dir.empty();
+				for (const char *library : qiyu_libraries) {
+					const std::string path = native_library_dir + "/" + library;
+					if (access(path.c_str(), R_OK) != 0) {
+						has_qiyu_sdk = false;
+						break;
+					}
+				}
+				if (!has_qiyu_sdk) {
+					U_LOG_I("Skipping runtime package %s for %s: Qiyu SDK libraries are missing",
+					        service.getPackageName().c_str(), clazz_name);
+					continue;
+				}
+			}
+			return app_info;
+		}
+	} catch (std::exception const &e) {
+		U_LOG_E("Could not find runtime package containing %s: %s", clazz_name, e.what());
 	}
 
+	U_LOG_E("No installed OpenXR runtime package contains class %s", clazz_name);
+	return {};
+}
+
+static wrap::java::lang::Class
+loadClassFromLoadedRuntimeApk(jobject application_context, const char *clazz_name)
+{
 	const std::string runtime_source_dir = getRuntimeSourceDir();
 	const std::string native_library_dir = getRuntimeNativeLibraryDir();
 	if (runtime_source_dir.empty() || native_library_dir.empty()) {
@@ -241,6 +322,56 @@ loadClassFromRuntimeApk(jobject application_context, const char *clazz_name)
 	const std::string runtime_apk_path = runtime_source_dir + "/base.apk";
 	return loadClassFromApkWithNativePath(
 	    application_context, runtime_apk_path.c_str(), clazz_name, native_library_dir);
+}
+
+wrap::java::lang::Class
+loadClassFromRuntimeApk(jobject application_context, const char *clazz_name)
+{
+	if (!application_context) {
+		U_LOG_E("Could not load class %s, invalid context", clazz_name);
+		return {};
+	}
+
+	if (!runtimeLibraryIsLoaderNamed()) {
+		auto clazz = loadClassFromLoadedRuntimeApk(application_context, clazz_name);
+		if (!clazz.isNull()) {
+			return clazz;
+		}
+	}
+
+	auto app_info = getRuntimeAppInfoForClass(application_context, clazz_name);
+	if (!app_info.isNull()) {
+		auto clazz = loadClassFromPackage(app_info, application_context, clazz_name);
+		if (!clazz.isNull()) {
+			return clazz;
+		}
+	}
+
+	return runtimeLibraryIsLoaderNamed() ? loadClassFromLoadedRuntimeApk(application_context, clazz_name)
+	                                     : wrap::java::lang::Class{};
+}
+
+std::string
+getRuntimeNativeLibraryDir(jobject application_context, const char *clazz_name)
+{
+	if (!runtimeLibraryIsLoaderNamed()) {
+		return ::xrt::auxiliary::android::getRuntimeNativeLibraryDir();
+	}
+
+	auto app_info = getRuntimeAppInfoForClass(application_context, clazz_name);
+	if (!app_info.isNull()) {
+		const std::string native_library_dir = app_info.getNativeLibraryDir();
+		if (!native_library_dir.empty()) {
+			return native_library_dir;
+		}
+		U_LOG_E("Runtime package containing %s has no native library directory", clazz_name);
+	}
+
+	if (runtimeLibraryIsLoaderNamed()) {
+		return {};
+	}
+
+	return ::xrt::auxiliary::android::getRuntimeNativeLibraryDir();
 }
 
 } // namespace xrt::auxiliary::android
@@ -374,7 +505,8 @@ android_call_runtime_activity_boolean_method(struct _JavaVM *vm,
 		return false;
 	}
 
-	const std::string native_library_dir = xrt::auxiliary::android::getRuntimeNativeLibraryDir();
+	const std::string native_library_dir =
+	    xrt::auxiliary::android::getRuntimeNativeLibraryDir(static_cast<jobject>(application_context), class_name);
 	if (native_library_dir.empty()) {
 		U_LOG_E("Could not determine Runtime native library directory");
 		return false;

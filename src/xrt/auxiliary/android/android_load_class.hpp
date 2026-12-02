@@ -13,6 +13,8 @@
 
 #include "wrap/android.app.h"
 
+#include <string>
+
 #ifdef XRT_OS_ANDROID
 
 //! C++-only functionality in the Android auxiliary library
@@ -59,6 +61,9 @@ loadClassFromApk(jobject application_context, const char *apk_path, const char *
  */
 wrap::java::lang::Class
 loadClassFromRuntimeApk(jobject application_context, const char *clazz_name);
+
+std::string
+getRuntimeNativeLibraryDir(jobject application_context, const char *clazz_name);
 
 } // namespace xrt::auxiliary::android
 

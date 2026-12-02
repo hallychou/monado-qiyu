@@ -398,17 +398,22 @@ oxr_instance_create(struct oxr_logger *log,
 	         createInfo->applicationInfo.applicationName);
 
 #ifdef XRT_OS_ANDROID
-	/// @todo should not depend on this, use loader init data instead
-	XrInstanceCreateInfoAndroidKHR const *create_info_android = OXR_GET_INPUT_FROM_CHAIN(
-	    createInfo, XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR, XrInstanceCreateInfoAndroidKHR);
-	/// @todo should be removed once we find a proper way to access JavaVM/context through
-	///       xrt_instance_android interface
-	android_globals_store_vm_and_activity((struct _JavaVM *)create_info_android->applicationVM,
-	                                      create_info_android->applicationActivity);
-	android_looper_poll_until_activity_resumed((struct _JavaVM *)create_info_android->applicationVM,
-	                                           create_info_android->applicationActivity);
-	i_info.platform_info.vm = (struct _JavaVM *)create_info_android->applicationVM;
-	i_info.platform_info.context = create_info_android->applicationActivity;
+	struct _JavaVM *application_vm = NULL;
+	void *application_activity = NULL;
+	if (extensions->KHR_android_create_instance) {
+		XrInstanceCreateInfoAndroidKHR const *create_info_android = OXR_GET_INPUT_FROM_CHAIN(
+		    createInfo, XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR, XrInstanceCreateInfoAndroidKHR);
+		application_vm = (struct _JavaVM *)create_info_android->applicationVM;
+		application_activity = create_info_android->applicationActivity;
+		android_globals_store_vm_and_activity(application_vm, application_activity);
+	} else {
+		application_vm = android_globals_get_vm();
+		application_activity = android_globals_get_activity();
+	}
+
+	android_looper_poll_until_activity_resumed(application_vm, application_activity);
+	i_info.platform_info.vm = application_vm;
+	i_info.platform_info.context = application_activity;
 #endif
 
 

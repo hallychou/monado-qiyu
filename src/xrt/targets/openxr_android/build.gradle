@@ -245,6 +245,7 @@ android {
             flavor.ndk.abiFilters "arm64-v8a"
             flavor.externalNativeBuild.cmake.arguments += "-DXRT_BUILD_DRIVER_QIYU=ON"
             flavor.externalNativeBuild.cmake.arguments += "-DQIYU_NATIVE_SDK_DIR=${qiyuSdkDir}"
+            flavor.externalNativeBuild.cmake.arguments += "-DXRT_FEATURE_OPENXR_PERFORMANCE_SETTINGS=ON"
             flavor.externalNativeBuild.cmake.targets "qiyu_bridge"
         }
         flavor.externalNativeBuild.cmake.targets "openxr_monado"

@@ -99,10 +99,16 @@ oxr_check_android_extensions(struct oxr_logger *log,
 {
 	// We need the XR_KHR_android_create_instance extension.
 	if (!extensions->KHR_android_create_instance) {
+		if (android_globals_get_vm() != NULL && android_globals_get_activity() != NULL) {
+			oxr_warn(log,
+			         "Application did not enable XR_KHR_android_create_instance; "
+			         "using the Activity supplied during loader initialization");
+			return XR_SUCCESS;
+		}
 		return oxr_error(log, XR_ERROR_INITIALIZATION_FAILED,
 		                 "(createInfo->enabledExtensionNames) "
 		                 "Mandatory platform-specific extension " XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME
-		                 " not specified");
+		                 " not specified and loader initialization did not provide an Activity");
 	}
 
 	{
