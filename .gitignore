@@ -109,11 +109,11 @@ vk_layer_settings.txt
 .python-version
 
 # Ignore Nix files
-result/
-.direnv/
+/result
+/.direnv/
 
 # Ignore direnv file (if you need this, create it yourself)
-.envrc
+/.envrc
 
 # Kotlin
 .kotlin
