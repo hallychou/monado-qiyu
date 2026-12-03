@@ -21,6 +21,7 @@
 #include "gui_var_views.h"
 #include "gui_var_render.h"
 #include "gui_var_finder.h"
+#include "gui_var_window_picker.h"
 
 
 /*
@@ -98,6 +99,11 @@ struct debug_scene
 
 	struct curated_state cs;
 
+	struct gui_var_window_picker picker;
+
+	//! In advanced UI, show every root instead of only picked ones.
+	bool show_all_windows;
+
 	struct gui_scale_controls scale_controls;
 };
 
@@ -118,11 +124,19 @@ advanced_scene_render(struct debug_scene *ds, struct gui_program *p)
 	struct gui_var_render_state state;
 	gui_var_render_state_init(&state, p, &ds->views);
 
-	gui_var_render_all_roots(&state);
+	if (ds->show_all_windows) {
+		gui_var_render_all_roots(&state);
+	} else {
+		gui_var_window_picker_render(&ds->picker, &state);
+	}
 
 	igBegin("Advanced UI", NULL, 0);
 	igCheckbox("Show advanced UI", &g_show_advanced_gui);
 	gui_program_render_scale_controls(p, &ds->scale_controls);
+	igCheckbox("Show all windows", &ds->show_all_windows);
+	if (!ds->show_all_windows && igCollapsingHeader_BoolPtr("Windows", NULL, ImGuiTreeNodeFlags_DefaultOpen)) {
+		gui_var_window_picker_render_list(&ds->picker);
+	}
 	igEnd();
 }
 
@@ -171,6 +185,37 @@ curated_setup_finder(struct gui_var_finder *f, struct curated_state *cs)
 	gui_var_finder_add_cb(f, "App timing info", "Minimum app time(ms)", curated_on_app_min, cs);
 }
 
+struct curated_visit
+{
+	struct gui_var_finder *finder;
+	struct gui_var_window_picker *picker;
+	struct gui_var_render_state *render;
+};
+
+static void
+curated_on_root_enter(struct u_var_root_info *info, void *priv)
+{
+	struct curated_visit *cv = (struct curated_visit *)priv;
+	gui_var_finder_on_root_enter(cv->finder, info);
+	gui_var_window_picker_on_root_enter(cv->picker, cv->render, info);
+}
+
+static void
+curated_on_elem(struct u_var_info *info, void *priv)
+{
+	struct curated_visit *cv = (struct curated_visit *)priv;
+	gui_var_finder_on_elem(cv->finder, info);
+	gui_var_window_picker_on_elem(cv->picker, cv->render, info);
+}
+
+static void
+curated_on_root_exit(struct u_var_root_info *info, void *priv)
+{
+	struct curated_visit *cv = (struct curated_visit *)priv;
+	gui_var_finder_on_root_exit(cv->finder, info);
+	gui_var_window_picker_on_root_exit(cv->picker, cv->render, info);
+}
+
 static void
 curated_render(struct debug_scene *ds, struct gui_program *p)
 {
@@ -179,10 +224,17 @@ curated_render(struct debug_scene *ds, struct gui_program *p)
 	struct gui_var_render_state render;
 	gui_var_render_state_init(&render, p, &ds->views);
 
-	// Collect the variables, the finder only resets the slots.
+	// Collect the curated variables and draw any picked roots in one visit.
+	struct curated_visit cv = {
+	    .finder = ds->finder,
+	    .picker = &ds->picker,
+	    .render = &render,
+	};
 	U_ZERO(&cs->timing.apps);
 	cs->timing.app_count = 0;
-	gui_var_finder_visit(ds->finder);
+	gui_var_finder_begin(ds->finder);
+	gui_var_window_picker_begin(&ds->picker);
+	u_var_visit(curated_on_root_enter, curated_on_root_exit, curated_on_elem, &cv);
 
 	// Always enable the mirror sink.
 	if (cs->mirror.enable != NULL) {
@@ -224,6 +276,11 @@ curated_render(struct debug_scene *ds, struct gui_program *p)
 				DRAW(timing.present_to_display);
 			}
 
+			igEndTabItem();
+		}
+
+		if (igBeginTabItem("Windows", NULL, 0)) {
+			gui_var_window_picker_render_list(&ds->picker);
 			igEndTabItem();
 		}
 
@@ -297,6 +354,7 @@ gui_scene_debug(struct gui_program *p)
 
 	ds->base.render = scene_render;
 	ds->base.destroy = scene_destroy;
+	ds->show_all_windows = true;
 
 	xrt_result_t xret = gui_var_finder_create(&ds->finder);
 	if (xret != XRT_SUCCESS) {
