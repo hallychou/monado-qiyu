@@ -13,6 +13,8 @@
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_config_have.h"
 
+#include "os/os_threading.h"
+
 
 #ifdef __cplusplus
 extern "C" {
