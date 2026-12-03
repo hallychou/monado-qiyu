@@ -429,9 +429,9 @@ get_controller_data(JNIEnv *env, qiyu_ControllerData *left, qiyu_ControllerData 
 				controller.position = {floats[offset + 4], floats[offset + 5], floats[offset + 6]};
 				controller.rotation = {floats[offset + 7], floats[offset + 8], floats[offset + 9],
 				                       floats[offset + 10]};
-				controller.velocity = {floats[offset + 11], floats[offset + 12], floats[offset + 13]};
+				controller.velocity = {floats[offset + 11], floats[offset + 12], -floats[offset + 13]};
 				controller.angVelocity = {floats[offset + 14], floats[offset + 15],
-				                          floats[offset + 16]};
+				                          -floats[offset + 16]};
 			}
 		}
 	}
