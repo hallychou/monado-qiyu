@@ -79,8 +79,7 @@ rift_get_radio_id(struct rift_hmd *hmd, uint8_t out_radio_id[5]);
  * @param frame_start_ns When the frame's first payload packet arrived, in local monotonic time.
  * @param pts       The PTS of the frame, in the camera's own clock. Only used for logging.
  *
- * @return True when an exposure time was written. False when no exposure lines up with the frame, in which case the
- *         caller should keep whatever timestamp it already had.
+ * @return True when an exposure time was written. False when no exposure lines up with the frame.
  */
 bool
 rift_hmd_frame_timestamp_callback(void *user_data,             //
