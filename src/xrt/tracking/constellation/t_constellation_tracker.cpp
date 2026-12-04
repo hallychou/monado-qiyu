@@ -11,6 +11,7 @@
 #include "xrt/xrt_defines.h"
 
 #include "util/u_time.h"
+#include "util/u_trace_marker.h"
 #include "util/u_tracking_origin.h"
 
 #include "math/m_predict.h"
@@ -117,19 +118,21 @@ collect_devices_nearest_first(ConstellationTracker *tracker,
 	return device_count;
 }
 
-extern "C" void *
-run_room_calibration_func(void *ptr)
+/*!
+ * Runs the optimize and writes the solved camera poses back. The devices are left to the caller, since
+ * deterministic mode already holds device_lock here.
+ */
+static bool
+run_rig_calibration(ConstellationTracker *tracker, rig_calibration::CalibrationResult &result)
 {
-	ConstellationTracker *tracker = static_cast<ConstellationTracker *>(ptr);
 	auto &calib = tracker->rig_calibration;
 
-	rig_calibration::CalibrationResult result;
 	if (!calib->optimize(result)) {
 		std::unique_lock<os::Mutex> lock(tracker->rig_calibration_lock);
 
 		CT_ERROR(tracker, "Offline sensor calibration failed!");
 		tracker->running_calibration = false;
-		return nullptr;
+		return false;
 	}
 
 	for (const auto &calibration_camera : result.cameras) {
@@ -152,7 +155,13 @@ run_room_calibration_func(void *ptr)
 		tracker->running_calibration = false;
 	}
 
-	std::shared_lock devices_lock(tracker->device_lock);
+	return true;
+}
+
+//! Must be called with @ref ConstellationTracker::device_lock held.
+static void
+apply_rig_calibration_to_devices(ConstellationTracker *tracker, const rig_calibration::CalibrationResult &result)
+{
 	for (auto &device : tracker->devices) {
 		// Re-enable all devices now that setup is done.
 		device->enabled.store(true);
@@ -166,6 +175,38 @@ run_room_calibration_func(void *ptr)
 			});
 		}
 	}
+}
+
+extern "C" void *
+rig_calibration_thread_func(void *ptr)
+{
+	ConstellationTracker *tracker = static_cast<ConstellationTracker *>(ptr);
+	os_thread_helper *oth = &tracker->rig_calibration_thread;
+
+	U_TRACE_SET_THREAD_NAME("Rig Calibration");
+	os_thread_name_self("Rig Calibration");
+
+	os_thread_helper_lock(oth);
+	while (os_thread_helper_is_running_locked(oth)) {
+		// The flag catches a wake that lands before we get to waiting.
+		if (!tracker->rig_calibration_wake_pending) {
+			os_thread_helper_wait_locked(oth);
+			continue;
+		}
+		tracker->rig_calibration_wake_pending = false;
+
+		os_thread_helper_unlock(oth);
+
+		// Only woken once checkSensorCalibration has stopped collecting.
+		rig_calibration::CalibrationResult result;
+		if (run_rig_calibration(tracker, result)) {
+			std::shared_lock devices_lock(tracker->device_lock);
+			apply_rig_calibration_to_devices(tracker, result);
+		}
+
+		os_thread_helper_lock(oth);
+	}
+	os_thread_helper_unlock(oth);
 
 	return nullptr;
 }
@@ -659,9 +700,8 @@ Camera::handleStepComplete(CameraSample &sample)
 	// Both callers hold `tracker->device_lock`, which is what lets this resolve the sample's devices.
 	tracker->rig_calibration->pushCameraSample(tracker, sample);
 
-	if (!tracker->checkSensorCalibration()) {
-		CT_ERROR(tracker, "Sensor tried to do calibration but it failed.");
-	}
+	// Cheap since the counts are kept as samples are pushed.
+	tracker->checkSensorCalibration();
 
 	for (uint32_t i = 0; i < sample.device_count; i++) {
 		auto &sample_device = sample.device_states[i];
@@ -1505,7 +1545,7 @@ ConstellationTracker::ConstellationTracker(t_constellation_tracker_params *param
 	for (auto &mosaic : this->mosaics) {
 		for (auto &camera : mosaic->cameras) {
 			// The solve works in OpenCV space, and its world is the tracking origin: that is the frame the
-			// solved poses are written back into below in checkSensorCalibration.
+			// solved poses are written back into in run_rig_calibration.
 			xrt_pose Tcv_origin_cam;
 			math_pose_convert_from_opencv(&camera->locked_data.Txr_origin_cam, &Tcv_origin_cam);
 
@@ -1518,6 +1558,13 @@ ConstellationTracker::ConstellationTracker(t_constellation_tracker_params *param
 			    .has_concrete_pose = camera->locked_data.has_concrete_pose,
 			});
 		}
+	}
+
+	if (os_thread_helper_init(&this->rig_calibration_thread) < 0) {
+		throw std::runtime_error("Rig calibration thread failed to init");
+	}
+	if (os_thread_helper_start(&this->rig_calibration_thread, rig_calibration_thread_func, this) < 0) {
+		throw std::runtime_error("Starting rig calibration thread failed");
 	}
 
 	CT_DEBUG(this, "Created constellation tracker with %zu mosaics", this->mosaics.size());
@@ -1578,68 +1625,60 @@ ConstellationTracker::needSensorCalibration()
 	return need_sensor_calibration;
 }
 
-bool
+void
 ConstellationTracker::checkSensorCalibration()
 {
-	std::unique_lock<os::Mutex> lock(this->rig_calibration_lock);
+	{
+		std::unique_lock<os::Mutex> lock(this->rig_calibration_lock);
 
-	if (this->running_calibration) {
-		return true;
-	}
-
-	uint32_t num_cameras = 0;
-	for (const auto &mosaic : this->mosaics) {
-		num_cameras += mosaic->cameras.size();
-	}
-
-	// No calibration needed
-	if (!this->needSensorCalibration()) {
-		return true;
-	}
-
-	auto &calib = this->rig_calibration;
-
-	// Start collecting data if we haven't
-	if (!calib->isCollectingData()) {
-		calib->beginCollectingData();
-
-		// Enable the first device, disable all others, for the purposes of clean data.
-		bool is_first = true;
-		for (auto &device : this->devices) {
-			device->enabled.store(is_first);
-			is_first = false;
+		if (this->running_calibration) {
+			return;
 		}
+
+		// No calibration needed
+		if (!this->needSensorCalibration()) {
+			return;
+		}
+
+		auto &calib = this->rig_calibration;
+
+		// Start collecting data if we haven't
+		if (!calib->isCollectingData()) {
+			calib->beginCollectingData();
+
+			// Enable the first device, disable all others, for the purposes of clean data.
+			bool is_first = true;
+			for (auto &device : this->devices) {
+				device->enabled.store(is_first);
+				is_first = false;
+			}
+		}
+
+		if (!calib->readyToCalibrate()) {
+			// Nothing yet
+			return;
+		}
+
+		// Stop collecting data
+		calib->endCollectingData();
+
+		// Mark that we're now going to be running one
+		this->running_calibration = true;
 	}
 
-	size_t num_samples;
-	if (!calib->numSamplesForBestDevice(num_samples)) {
-		// Nothing yet
-		return true;
+	// Inline so the results land on the same sample every run, device_lock is already held.
+	if (this->deterministic) {
+		rig_calibration::CalibrationResult result;
+		if (run_rig_calibration(this, result)) {
+			apply_rig_calibration_to_devices(this, result);
+		}
+		return;
 	}
 
-	// @todo Figure out a good number for this, it probably is going to depend on time, "seen by multiple cameras at
-	//       once", and other factors rather than pure sample count?
-	if (num_samples < (num_cameras * 1500)) {
-		return true;
-	}
-
-	// Stop collecting data
-	calib->endCollectingData();
-
-	if (!this->rig_calibration_thread.initialized) {
-		os_thread_helper_init(&this->rig_calibration_thread);
-	}
-
-	// If one was already running, wait for it to stop.
-	os_thread_helper_stop_and_wait(&this->rig_calibration_thread);
-
-	// Mark that we're now going to be running one
-	this->running_calibration = true;
-
-	// Try to start the new thread
-	os_thread_helper_start(&this->rig_calibration_thread, run_room_calibration_func, this);
-
-	return true;
+	os_thread_helper_lock(&this->rig_calibration_thread);
+	this->rig_calibration_wake_pending = true;
+	os_thread_helper_signal_locked(&this->rig_calibration_thread);
+	os_thread_helper_unlock(&this->rig_calibration_thread);
 }
 
 void

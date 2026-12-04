@@ -70,6 +70,13 @@ public: // Fields
 	std::vector<DeviceCameraSample> camera_samples;
 	std::vector<xrt_imu_sample> imu_samples;
 
+	//! Bitmask of the cameras that saw the device in each exposure, keyed by mosaic and sequence ID.
+	std::map<std::pair<uint32_t, uint64_t>, uint64_t> exposure_cameras;
+	//! Samples per camera, indexed like @ref RigCalibration::cameras. Sized on the first camera sample.
+	std::vector<uint32_t> num_samples_per_camera;
+	//! Exposures each pair of cameras shared, row-major num_cameras x num_cameras.
+	std::vector<uint32_t> num_samples_pairings;
+
 public: // Methods
 	DeviceSamples();
 };
@@ -226,7 +233,7 @@ public: // Methods
 	optimize(CalibrationResult &out_result);
 
 	bool
-	numSamplesForBestDevice(size_t &out_num_samples) const;
+	readyToCalibrate() const;
 
 private: // Methods
 	//! Must be called with `lock` already held.
@@ -235,6 +242,13 @@ private: // Methods
 
 	DeviceSamples &
 	getDeviceSamplesLocked(t_constellation_device_id_t device_id);
+
+	//! Updates the counts @ref readyToCalibrate reads. Must be called with `lock` already held.
+	void
+	countCameraSampleLocked(DeviceSamples &device_samples,
+	                        size_t camera_index,
+	                        uint32_t mosaic_idx,
+	                        uint64_t sequence_id);
 
 	/*!
 	 * Runs one full solve over the given samples, with every camera timestamp shifted by @p camera_time_offset_ns.

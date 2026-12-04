@@ -37,6 +37,7 @@
 #include <mutex>
 #include <string>
 #include <algorithm>
+#include <set>
 
 
 namespace {
@@ -1226,6 +1227,15 @@ RigCalibration::pushCameraSample(ConstellationTracker *tracker, const CameraSamp
 		return;
 	}
 
+	size_t camera_index = SIZE_MAX;
+	for (size_t i = 0; i < this->cameras.size(); i++) {
+		if (this->cameras[i].mosaic_idx == sample.mosaic_index &&
+		    this->cameras[i].camera_idx == sample.camera_index) {
+			camera_index = i;
+			break;
+		}
+	}
+
 	for (uint32_t i = 0; i < sample.device_count; i++) {
 		const auto &device_state = sample.device_states[i];
 
@@ -1300,6 +1310,12 @@ RigCalibration::pushCameraSample(ConstellationTracker *tracker, const CameraSamp
 
 		auto &device_samples = this->getDeviceSamplesLocked(device_id);
 		device_samples.camera_samples.push_back(device_sample);
+
+		// Unknown cameras are still kept, the solve is what reports them.
+		if (camera_index != SIZE_MAX) {
+			this->countCameraSampleLocked(device_samples, camera_index, device_sample.mosaic_idx,
+			                              device_sample.sequence_id);
+		}
 	}
 }
 
@@ -1548,22 +1564,66 @@ RigCalibration::optimize(CalibrationResult &out_result)
 }
 
 bool
-RigCalibration::numSamplesForBestDevice(size_t &out_num_samples) const
+RigCalibration::readyToCalibrate() const
 {
+	constexpr uint32_t kMinPairedSamples = 1500;
+
+	// Only reads the counts kept by pushCameraSample, so it's cheap enough for every camera frame.
+	std::unique_lock<os::Mutex> lock(this->lock);
+
 	if (this->cameras.size() == 0) {
 		assert(false); // This should never happen
 		return false;
 	}
-
-	std::unique_lock<os::Mutex> lock(this->lock);
 
 	t_constellation_device_id_t best_device;
 	if (!this->bestDeviceLocked(best_device)) {
 		return false;
 	}
 
-	out_num_samples = this->device_samples.find(best_device)->second.camera_samples.size();
-	return true;
+	const DeviceSamples &device_samples = this->device_samples.find(best_device)->second;
+	const auto &num_samples_per_camera = device_samples.num_samples_per_camera;
+	const auto &num_samples_pairings = device_samples.num_samples_pairings;
+	const size_t num_cameras = this->cameras.size();
+
+	// Sized on the first camera sample, so empty means nothing has been seen yet.
+	if (num_samples_per_camera.empty()) {
+		return false;
+	}
+
+	// The weakest pairing along the best chain from each camera back to the first camera of its mosaic.
+	std::vector<uint32_t> num_samples_chain_to_root(num_cameras, 0);
+	std::set<size_t> seen_mosaics;
+	for (size_t i = 0; i < num_cameras; i++) {
+		if (seen_mosaics.insert(this->cameras[i].mosaic_idx).second) {
+			// Bounded by the root's own samples, so a lone camera still has to see the device.
+			num_samples_chain_to_root[i] = num_samples_per_camera[i];
+		}
+	}
+
+	// Widest path search, always expanding the unvisited camera with the strongest chain.
+	std::vector<bool> visited(num_cameras, false);
+	for (size_t iteration = 0; iteration < num_cameras; iteration++) {
+		size_t best = SIZE_MAX;
+		for (size_t i = 0; i < num_cameras; i++) {
+			if (!visited[i] &&
+			    (best == SIZE_MAX || num_samples_chain_to_root[i] > num_samples_chain_to_root[best])) {
+				best = i;
+			}
+		}
+		visited[best] = true;
+
+		for (size_t i = 0; i < num_cameras; i++) {
+			uint32_t through_best =
+			    std::min(num_samples_chain_to_root[best], num_samples_pairings[best * num_cameras + i]);
+			num_samples_chain_to_root[i] = std::max(num_samples_chain_to_root[i], through_best);
+		}
+	}
+
+	uint32_t weakest_chain = *std::min_element(num_samples_chain_to_root.begin(), num_samples_chain_to_root.end());
+	RS_TRACE(this, "Weakest camera chain has %u samples, need %u", weakest_chain, kMinPairedSamples);
+
+	return weakest_chain >= kMinPairedSamples;
 }
 
 bool
@@ -1872,6 +1932,40 @@ DeviceSamples &
 RigCalibration::getDeviceSamplesLocked(t_constellation_device_id_t device_id)
 {
 	return this->device_samples[device_id];
+}
+
+void
+RigCalibration::countCameraSampleLocked(DeviceSamples &device_samples,
+                                        size_t camera_index,
+                                        uint32_t mosaic_idx,
+                                        uint64_t sequence_id)
+{
+	static_assert(XRT_CONSTELLATION_MAX_TRACKING_MOSAICS * XRT_TRACKING_MAX_FRAME_SOURCES <= 64,
+	              "Every camera needs a bit in DeviceSamples::exposure_cameras");
+
+	const size_t num_cameras = this->cameras.size();
+	if (device_samples.num_samples_per_camera.empty()) {
+		device_samples.num_samples_per_camera.resize(num_cameras, 0);
+		device_samples.num_samples_pairings.resize(num_cameras * num_cameras, 0);
+	}
+
+	uint64_t &seen = device_samples.exposure_cameras[{mosaic_idx, sequence_id}];
+	const uint64_t camera_bit = uint64_t(1) << camera_index;
+	if ((seen & camera_bit) != 0) {
+		return; // Already counted for this exposure.
+	}
+
+	device_samples.num_samples_per_camera[camera_index]++;
+
+	// Pair up with every camera that already saw this exposure.
+	for (size_t other = 0; other < num_cameras; other++) {
+		if ((seen & (uint64_t(1) << other)) != 0) {
+			device_samples.num_samples_pairings[camera_index * num_cameras + other]++;
+			device_samples.num_samples_pairings[other * num_cameras + camera_index]++;
+		}
+	}
+
+	seen |= camera_bit;
 }
 
 }; // namespace xrt::tracking::constellation::optimizer::rig_calibration

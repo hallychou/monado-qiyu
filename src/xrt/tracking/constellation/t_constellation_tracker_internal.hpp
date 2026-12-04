@@ -439,7 +439,10 @@ public: // Fields
 	std::unique_ptr<DataRecorder> data_recorder{};
 
 	mutable os::Mutex rig_calibration_lock{};
+	//! Always running, woken to run the optimize once the data is ready. Unused in deterministic mode.
 	os_thread_helper rig_calibration_thread{};
+	//! Set to wake @ref rig_calibration_thread, protected by its mutex.
+	bool rig_calibration_wake_pending{false};
 	bool running_calibration{false};
 	std::unique_ptr<rig_calibration::RigCalibration> rig_calibration{};
 
@@ -476,7 +479,11 @@ public: // Methods
 	bool
 	needSensorCalibration();
 
-	bool
+	/*!
+	 * Starts collecting if needed, and once there's enough data stops and runs the optimize. That is inline in
+	 * deterministic mode, otherwise on @ref rig_calibration_thread. Must be called with @ref device_lock held.
+	 */
+	void
 	checkSensorCalibration();
 
 	void
