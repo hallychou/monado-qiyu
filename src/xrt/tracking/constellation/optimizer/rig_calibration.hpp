@@ -50,6 +50,7 @@ public: // Fields
 	uint32_t camera_idx;
 
 	timepoint_ns timestamp_ns;
+	uint64_t sequence_id;
 
 	/*!
 	 * The seed pose that the tracker recovered. This may not have any actual measurement taken into account.

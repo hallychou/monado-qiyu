@@ -92,6 +92,8 @@ struct Keyframe
 	uint32_t mosaic_idx;
 	//! The timestamp of this observation
 	timepoint_ns timestamp_ns;
+	//! The per-mosaic sequence ID of this observation.
+	uint64_t sequence_id;
 
 	/*!
 	 * Set once this keyframe can no longer accept observations due to marginalization or age.

@@ -88,6 +88,7 @@ struct OptimizationCameraSample
 struct DeviceKeyframe
 {
 	timepoint_ns timestamp_ns;
+	uint64_t sequence_id;
 	PreintegratedImuSamples preintegration;
 	std::vector<OptimizationCameraSample> camera_samples;
 };
@@ -1288,6 +1289,7 @@ RigCalibration::pushCameraSample(ConstellationTracker *tracker, const CameraSamp
 		    .camera_idx = sample.camera_index,
 
 		    .timestamp_ns = sample.timestamp_ns,
+		    .sequence_id = sample.sequence_id,
 
 		    .Tcv_cam_device_seed = found_pose.Tcv_cam_device,
 
@@ -1589,10 +1591,7 @@ RigCalibration::solveWithCameraTimeOffset(t_constellation_device_id_t device_id,
 	// Seed with our identity bias.
 	ImuBias<ImuBiasJet> imu_bias = ImuBias<double>().seed();
 
-	/*
-	 * Applied before the grouping below, so a shift large enough to move a sample past a neighbour changes which
-	 * keyframe it lands in, exactly as a real timing error would have.
-	 */
+	// Shift the samples by the camera time offset.
 	for (auto &camera_sample : camera_samples) {
 		camera_sample.timestamp_ns += camera_time_offset_ns;
 	}
@@ -1619,7 +1618,7 @@ RigCalibration::solveWithCameraTimeOffset(t_constellation_device_id_t device_id,
 		                 if (a.mosaic_idx != b.mosaic_idx) {
 			                 return a.mosaic_idx < b.mosaic_idx;
 		                 }
-		                 return a.timestamp_ns < b.timestamp_ns;
+		                 return a.sequence_id < b.sequence_id;
 	                 });
 
 	auto keyframes = std::vector<DeviceKeyframe>();
@@ -1628,6 +1627,7 @@ RigCalibration::solveWithCameraTimeOffset(t_constellation_device_id_t device_id,
 	{ // Construct non-preintegrated keyframes, grouping each mosaic's synchronized exposure together.
 		DeviceKeyframe accumulated_keyframe = DeviceKeyframe{
 		    .timestamp_ns = camera_samples.front().timestamp_ns,
+		    .sequence_id = camera_samples.front().sequence_id,
 		    .preintegration = PreintegratedImuSamples::Identity(),
 		    .camera_samples = {},
 		};
@@ -1639,14 +1639,14 @@ RigCalibration::solveWithCameraTimeOffset(t_constellation_device_id_t device_id,
 			 * always starts a new keyframe no matter how close in time it lands.
 			 */
 			bool same_exposure = camera_sample.mosaic_idx == accumulated_mosaic_idx &&
-			                     std::abs(camera_sample.timestamp_ns - accumulated_keyframe.timestamp_ns) <=
-			                         kKeyframeGroupingToleranceNs;
+			                     camera_sample.sequence_id == accumulated_keyframe.sequence_id;
 
 			if (!same_exposure) {
 				keyframes.push_back(std::move(accumulated_keyframe));
 
 				accumulated_keyframe = DeviceKeyframe{
 				    .timestamp_ns = camera_sample.timestamp_ns,
+				    .sequence_id = camera_sample.sequence_id,
 				    .preintegration = PreintegratedImuSamples::Identity(),
 				    .camera_samples = {},
 				};

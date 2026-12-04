@@ -925,17 +925,14 @@ seedVelocityLocked(const SensorFusion &fusion, uint32_t keyframe_age, const xrt_
 
 	const time_duration_ns dt_ns = newer_timestamp_ns - older_timestamp_ns;
 
-	/*
-	 * Keyframes closer together than the tolerance that groups an exposure are the same instant as far as this is
-	 * concerned, and dividing by that interval turns blob noise into an arbitrarily large velocity.
-	 */
-	if (dt_ns < kKeyframeGroupingToleranceNs) {
+	// Sane limit for estimating.
+	if (dt_ns < (U_TIME_1US_IN_NS * 100LL)) {
 		return Vector3d::Zero();
 	}
 
 	Vector3d velocity = (map_vec3(Tcv_world_device_newer.position).cast<double>() -
 	                     map_vec3(Tcv_world_device_older.position).cast<double>()) /
-	                    (static_cast<double>(dt_ns) * 1e-9);
+	                    time_ns_to_s(dt_ns);
 
 	/*
 	 * One bad PnP seed is enough to produce a velocity that leaves the solve worse off than starting it at rest.
@@ -2539,6 +2536,7 @@ SensorFusion::pushKeyframeLocked(const constellation::CameraSample &sample)
 	Keyframe &keyframe = this->keyframe_storage[slot];
 	keyframe.mosaic_idx = sample.mosaic_index;
 	keyframe.timestamp_ns = sample.timestamp_ns;
+	keyframe.sequence_id = sample.sequence_id;
 	keyframe.sealed = false;
 	/*
 	 * Deliberately not clearing `observations`, would be very expensive.
@@ -2866,7 +2864,7 @@ SensorFusion::processCameraSampleLocked(const constellation::CameraSample &sampl
 			continue;
 		}
 
-		if (std::abs(sample.timestamp_ns - candidate.timestamp_ns) >= kKeyframeGroupingToleranceNs) {
+		if (sample.sequence_id != candidate.sequence_id) {
 			continue;
 		}
 
@@ -3012,9 +3010,10 @@ SensorFusion::getKeyframeTrackedPose(timepoint_ns requested_time_ns, xrt_space_r
 {
 	out_relation = XRT_SPACE_RELATION_ZERO;
 
+	//! @todo: Convert this relation history to use sequence IDs instead of a millisecond of slop.
 	if (auto keyframe_relation = this->device.keyframe_relation_history.getNearest( //
 	        requested_time_ns,                                                      //
-	        kKeyframeGroupingToleranceNs - 1)) {                                    //
+	        U_TIME_1MS_IN_NS - 1)) {                                                //
 		out_relation = keyframe_relation->relation;
 
 		SF_TRACE(this, "Used keyframe relation history for pose at ts %" PRIi64, requested_time_ns);

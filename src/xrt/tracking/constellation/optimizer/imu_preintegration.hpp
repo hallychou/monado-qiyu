@@ -62,15 +62,6 @@ constexpr double kMaxGyroBias = 0.05;
 constexpr double kMinAccelScale = 0.8;
 constexpr double kMaxAccelScale = 1.0 / kMinAccelScale;
 
-/*!
- * Camera samples from the same mosaic closer together than this are treated as one keyframe. Sometimes frame timestamps
- * are a couple microseconds off due to guesswork/interpolation, this groups them together.
- *
- * @todo We should by default group based on sequence_id! However, to make external users more reliable, let's not rely
- *       on that just yet until the infrasturcture for matching sequence ID across multiple cameras is available.
- */
-constexpr time_duration_ns kKeyframeGroupingToleranceNs = U_TIME_1MS_IN_NS;
-
 enum class ImuBiasStateIndex : int
 {
 	AccelBiasX,
