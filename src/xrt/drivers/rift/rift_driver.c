@@ -1540,6 +1540,7 @@ rift_hmd_frame_timestamp_callback(void *user_data,             //
 	 */
 	const time_duration_ns interval_ns = (time_duration_ns)hmd->tracking.frame_interval * U_TIME_1US_IN_NS;
 	const time_duration_ns window_ns = interval_ns / 2;
+	const time_duration_ns mid_exposure_offset_ns = (hmd->tracking.exposure_length * U_TIME_1US_IN_NS) / 2;
 
 	struct rift_exposure_event match = {0};
 	bool have_match = false;
@@ -1569,7 +1570,7 @@ rift_hmd_frame_timestamp_callback(void *user_data,             //
 		return false;
 	}
 
-	*out_timestamp = match.timestamp_ns + interval_ns;
+	*out_timestamp = match.timestamp_ns + interval_ns + mid_exposure_offset_ns;
 	*out_sequence_id = match.sequence_id + 1;
 
 	HMD_TRACE(hmd,
