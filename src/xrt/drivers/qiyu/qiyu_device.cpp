@@ -2276,6 +2276,10 @@ qiyu_hmd_create()
 
 	const auto flags = static_cast<u_device_alloc_flags>(U_DEVICE_ALLOC_HMD | U_DEVICE_ALLOC_TRACKING_NONE);
 	auto *hmd = U_DEVICE_ALLOCATE(QiyuHmd, flags, 1, 0);
+	{
+		std::lock_guard<std::mutex> lock(g_runtime.mutex);
+		++g_runtime.device_count;
+	}
 	hmd->base.name = XRT_DEVICE_GENERIC_HMD;
 	hmd->base.device_type = XRT_DEVICE_TYPE_HMD;
 	hmd->base.destroy = hmd_destroy;
@@ -2327,10 +2331,6 @@ qiyu_hmd_create()
 	}
 	u_distortion_mesh_set_none(&hmd->base);
 
-	{
-		std::lock_guard<std::mutex> lock(g_runtime.mutex);
-		++g_runtime.device_count;
-	}
 	return &hmd->base;
 }
 

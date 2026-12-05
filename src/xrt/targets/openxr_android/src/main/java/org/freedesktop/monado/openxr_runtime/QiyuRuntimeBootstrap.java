@@ -1,6 +1,14 @@
 package org.freedesktop.monado.openxr_runtime;
 
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.Application;
+import android.content.ActivityNotFoundException;
+import android.content.ComponentName;
+import android.content.Intent;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -15,9 +23,63 @@ import java.util.ArrayList;
 import java.util.List;
 
 public final class QiyuRuntimeBootstrap {
+    private static final String TAG = "QiyuRuntimeBootstrap";
+    private static final long QIYU_RELEASE_DELAY_MS = 500;
+    private static final long RETURN_HOME_DELAY_MS = 175;
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static final Runnable RELEASE_QIYU_SDK = QiyuRuntimeBootstrap::nativeReleaseIfPending;
+    private static final Runnable RETURN_HOME = QiyuRuntimeBootstrap::returnHomeIfAppropriate;
+    private static final Runnable QIYU_SDK_RELEASED = QiyuRuntimeBootstrap::scheduleHomeReturn;
     private static boolean bridgeLoaded;
     private static boolean dexInjected;
     private static volatile Activity qiyuActivity;
+    private static volatile String qiyuHostPackage;
+    private static volatile boolean qiyuActivityFinishing;
+    private static Application lifecycleApplication;
+    private static final Application.ActivityLifecycleCallbacks ACTIVITY_LIFECYCLE_CALLBACKS =
+            new Application.ActivityLifecycleCallbacks() {
+                @Override
+                public void onActivityCreated(Activity activity, android.os.Bundle state) {}
+
+                @Override
+                public void onActivityStarted(Activity activity) {}
+
+                @Override
+                public void onActivityResumed(Activity activity) {
+                    if (activity == qiyuActivity) {
+                        qiyuActivityFinishing = false;
+                        MAIN_HANDLER.removeCallbacks(RELEASE_QIYU_SDK);
+                        MAIN_HANDLER.removeCallbacks(RETURN_HOME);
+                        nativeActivityResumed(activity);
+                    }
+                }
+
+                @Override
+                public void onActivityPaused(Activity activity) {
+                    if (activity == qiyuActivity) {
+                        nativeActivityPaused(activity);
+                    }
+                }
+
+                @Override
+                public void onActivityStopped(Activity activity) {}
+
+                @Override
+                public void onActivitySaveInstanceState(Activity activity, android.os.Bundle state) {}
+
+                @Override
+                public void onActivityDestroyed(Activity activity) {
+                    if (activity == qiyuActivity) {
+                        qiyuActivityFinishing = activity.isFinishing();
+                        Log.i(TAG, "Host Activity destroyed; finishing=" + qiyuActivityFinishing);
+                        boolean sdkReleased = nativeActivityDestroyed(activity);
+                        if (sdkReleased) {
+                            scheduleHomeReturn();
+                        }
+                        qiyuActivity = null;
+                    }
+                }
+            };
 
     private QiyuRuntimeBootstrap() {}
 
@@ -47,6 +109,10 @@ public final class QiyuRuntimeBootstrap {
     public static synchronized boolean initializeQiyuSdkFromClient(
             Activity activity, String runtimeNativeLibraryDir) {
         qiyuActivity = activity;
+        qiyuHostPackage = activity.getPackageName();
+        qiyuActivityFinishing = false;
+        MAIN_HANDLER.removeCallbacks(RETURN_HOME);
+        registerActivityLifecycleCallbacks(activity.getApplication());
         if (!bridgeLoaded) {
             System.load(new File(runtimeNativeLibraryDir, "libashreader.so").getAbsolutePath());
             System.load(new File(runtimeNativeLibraryDir, "libsxrapi.so").getAbsolutePath());
@@ -60,7 +126,95 @@ public final class QiyuRuntimeBootstrap {
         } catch (ClassNotFoundException e) {
             throw new IllegalStateException("Qiyu SXR Java API is unavailable", e);
         }
+        MAIN_HANDLER.removeCallbacks(RELEASE_QIYU_SDK);
         return nativeInitializeQiyuSdk(activity);
+    }
+
+    private static void registerActivityLifecycleCallbacks(Application application) {
+        if (lifecycleApplication == application) {
+            return;
+        }
+        if (lifecycleApplication != null) {
+            lifecycleApplication.unregisterActivityLifecycleCallbacks(ACTIVITY_LIFECYCLE_CALLBACKS);
+        }
+        application.registerActivityLifecycleCallbacks(ACTIVITY_LIFECYCLE_CALLBACKS);
+        lifecycleApplication = application;
+    }
+
+    public static boolean scheduleQiyuSdkRelease() {
+        MAIN_HANDLER.removeCallbacks(RELEASE_QIYU_SDK);
+        return MAIN_HANDLER.postDelayed(RELEASE_QIYU_SDK, QIYU_RELEASE_DELAY_MS);
+    }
+
+    public static void onQiyuSdkReleased() {
+        Log.i(TAG, "Qiyu SDK release completed; checking host Activity");
+        if (!MAIN_HANDLER.post(QIYU_SDK_RELEASED)) {
+            Log.e(TAG, "Could not post Qiyu SDK release completion");
+        }
+    }
+
+    private static void scheduleHomeReturn() {
+        Activity activity = qiyuActivity;
+        boolean activityFinishing = activity != null && activity.isFinishing();
+        qiyuActivityFinishing = qiyuActivityFinishing || activityFinishing;
+        Log.i(TAG, "Checking post-release foreground; host Activity finishing=" + qiyuActivityFinishing);
+        if (lifecycleApplication == null || qiyuHostPackage == null) {
+            Log.e(TAG, "Cannot check foreground task without the host Application");
+            return;
+        }
+        MAIN_HANDLER.removeCallbacks(RETURN_HOME);
+        if (!MAIN_HANDLER.postDelayed(RETURN_HOME, RETURN_HOME_DELAY_MS)) {
+            Log.e(TAG, "Could not schedule return to the Qiyu Home activity");
+        }
+    }
+
+    private static void returnHomeIfAppropriate() {
+        Application application = lifecycleApplication;
+        String hostPackage = qiyuHostPackage;
+        if (application == null || hostPackage == null) {
+            return;
+        }
+
+        Intent homeIntent = new Intent(Intent.ACTION_MAIN);
+        homeIntent.addCategory(Intent.CATEGORY_HOME);
+        homeIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+        ComponentName homeActivity = homeIntent.resolveActivity(application.getPackageManager());
+        ActivityManager activityManager =
+                (ActivityManager) application.getSystemService(Activity.ACTIVITY_SERVICE);
+        if (activityManager == null) {
+            Log.e(TAG, "Could not inspect the foreground task before returning home");
+            return;
+        }
+
+        final ActivityManager.RunningTaskInfo foregroundTask;
+        try {
+            List<ActivityManager.RunningTaskInfo> tasks = activityManager.getRunningTasks(1);
+            if (tasks == null || tasks.isEmpty() || tasks.get(0).topActivity == null) {
+                Log.w(TAG, "Foreground task is unavailable; skipping automatic Home launch");
+                return;
+            }
+            foregroundTask = tasks.get(0);
+        } catch (SecurityException e) {
+            Log.w(TAG, "Cannot inspect the foreground task; skipping automatic Home launch", e);
+            return;
+        }
+
+        ComponentName topActivity = foregroundTask.topActivity;
+        boolean hostIsForeground = hostPackage.equals(topActivity.getPackageName());
+        boolean homeIsForeground = homeActivity != null && homeActivity.equals(topActivity);
+        Log.i(TAG, "Post-release foreground=" + topActivity.flattenToShortString()
+                + ", hostFinishing=" + qiyuActivityFinishing);
+        if (!homeIsForeground && !hostIsForeground) {
+            Log.i(TAG, "Another application is foreground; skipping automatic Home launch");
+            return;
+        }
+
+        try {
+            application.startActivity(homeIntent);
+            Log.i(TAG, "Started the default Home activity after Qiyu SDK release");
+        } catch (ActivityNotFoundException | SecurityException e) {
+            Log.e(TAG, "Could not start the default Home activity", e);
+        }
     }
 
     public static boolean startControllerVibrationOnUiThread(int controllerMask, float amplitude, float duration) {
@@ -173,4 +327,8 @@ public final class QiyuRuntimeBootstrap {
                                                    long[] metadata, float deltaTime);
     public static native boolean nativeEndVR();
     public static native boolean nativeRelease();
+    public static native boolean nativeReleaseIfPending();
+    public static native boolean nativeActivityPaused(Activity activity);
+    public static native boolean nativeActivityResumed(Activity activity);
+    public static native boolean nativeActivityDestroyed(Activity activity);
 }

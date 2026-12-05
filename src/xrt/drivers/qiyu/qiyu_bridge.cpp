@@ -23,6 +23,7 @@ struct QiyuApi
 	void *api_library = nullptr;
 	void *core_library = nullptr;
 	decltype(&qiyu_Init) init = nullptr;
+	decltype(&qiyu_Release) release = nullptr;
 	decltype(&qiyu_StartVR) start_vr = nullptr;
 	decltype(&qiyu_EndVR) end_vr = nullptr;
 	decltype(&qiyu_GetDeviceInfo) get_device_info = nullptr;
@@ -40,6 +41,11 @@ QiyuApi g_api;
 jobject g_activity = nullptr;
 std::mutex g_sdk_mutex;
 bool g_sdk_initialized = false;
+bool g_release_pending = false;
+bool g_activity_paused = false;
+bool g_sdk_release_succeeded = false;
+jmethodID g_schedule_release_method = nullptr;
+jmethodID g_sdk_released_method = nullptr;
 
 template<typename T>
 bool
@@ -67,6 +73,7 @@ load_qiyu_api()
 		return false;
 	}
 	return load_symbol(g_api.api_library, "qiyu_Init", &g_api.init) &&
+	       load_symbol(g_api.api_library, "qiyu_Release", &g_api.release) &&
 	       load_symbol(g_api.api_library, "qiyu_StartVR", &g_api.start_vr) &&
 	       load_symbol(g_api.api_library, "qiyu_EndVR", &g_api.end_vr) &&
 	       load_symbol(g_api.api_library, "qiyu_GetDeviceInfo", &g_api.get_device_info) &&
@@ -78,6 +85,41 @@ load_qiyu_api()
 	       load_symbol(g_api.api_library, "qiyu_IsControllerInit", &g_api.is_controller_init) &&
 	       load_symbol(g_api.api_library, "qiyu_GetControllerData", &g_api.get_controller_data) &&
 	       load_symbol(g_api.api_library, "qiyu_StartControllerVibration", &g_api.start_controller_vibration);
+}
+
+bool
+release_qiyu_sdk(JNIEnv *env, jclass bootstrap)
+{
+	if (!g_sdk_initialized) {
+		g_release_pending = false;
+		return true;
+	}
+	if (g_api.release == nullptr) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Qiyu SDK release function is unavailable");
+		return false;
+	}
+
+	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_Release enter");
+	const bool released = g_api.release();
+	if (!released) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "qiyu_Release failed");
+		return false;
+	}
+	if (g_activity != nullptr) {
+		env->DeleteGlobalRef(g_activity);
+		g_activity = nullptr;
+	}
+	g_sdk_initialized = false;
+	g_release_pending = false;
+	g_activity_paused = false;
+	g_sdk_release_succeeded = true;
+	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_Release return: true");
+	env->CallStaticVoidMethod(bootstrap, g_sdk_released_method);
+	if (env->ExceptionCheck()) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Could not notify Java of Qiyu SDK release");
+		env->ExceptionClear();
+	}
+	return true;
 }
 
 bool
@@ -129,7 +171,7 @@ register_qiyu_plugin_natives(JNIEnv *env)
 }
 
 jboolean
-native_initialize(JNIEnv *env, jclass, jobject activity)
+native_initialize(JNIEnv *env, jclass bootstrap, jobject activity)
 {
 	JavaVM *vm = nullptr;
 	if (activity == nullptr || env->GetJavaVM(&vm) != JNI_OK || vm == nullptr) {
@@ -138,8 +180,16 @@ native_initialize(JNIEnv *env, jclass, jobject activity)
 	}
 	std::lock_guard<std::mutex> lock(g_sdk_mutex);
 	if (g_sdk_initialized) {
-		__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "Reusing process-scoped Qiyu SDK initialization");
-		return JNI_TRUE;
+		if (g_activity != nullptr && env->IsSameObject(g_activity, activity)) {
+			g_release_pending = false;
+			g_activity_paused = false;
+			__android_log_print(ANDROID_LOG_INFO, "QiyuBridge",
+			                    "Reusing process-scoped Qiyu SDK initialization");
+			return JNI_TRUE;
+		}
+		if (!release_qiyu_sdk(env, bootstrap)) {
+			return JNI_FALSE;
+		}
 	}
 	if (!load_qiyu_api()) {
 		return JNI_FALSE;
@@ -158,6 +208,8 @@ native_initialize(JNIEnv *env, jclass, jobject activity)
 	}
 	g_activity = activity_global;
 	g_sdk_initialized = true;
+	g_sdk_release_succeeded = false;
+	g_activity_paused = false;
 	return JNI_TRUE;
 }
 
@@ -410,12 +462,96 @@ native_end_vr(JNIEnv *, jclass)
 }
 
 jboolean
-native_release(JNIEnv *, jclass)
+native_release_if_pending(JNIEnv *env, jclass bootstrap)
 {
 	std::lock_guard<std::mutex> lock(g_sdk_mutex);
-	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge",
-	                    "Deferring Qiyu SDK release until process exit to allow runtime recreation");
-	return g_sdk_initialized ? JNI_TRUE : JNI_FALSE;
+	if (g_release_pending && !release_qiyu_sdk(env, bootstrap)) {
+		return JNI_FALSE;
+	}
+	return g_sdk_release_succeeded ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean
+native_activity_paused(JNIEnv *env, jclass bootstrap, jobject activity)
+{
+	if (activity == nullptr) {
+		return JNI_FALSE;
+	}
+	std::lock_guard<std::mutex> lock(g_sdk_mutex);
+	if (!g_sdk_initialized || g_activity == nullptr || !env->IsSameObject(g_activity, activity)) {
+		return JNI_TRUE;
+	}
+	g_activity_paused = true;
+	if (g_release_pending) {
+		return release_qiyu_sdk(env, bootstrap) ? JNI_TRUE : JNI_FALSE;
+	}
+	return JNI_TRUE;
+}
+
+jboolean
+native_activity_resumed(JNIEnv *env, jclass, jobject activity)
+{
+	if (activity == nullptr) {
+		return JNI_FALSE;
+	}
+	std::lock_guard<std::mutex> lock(g_sdk_mutex);
+	if (!g_sdk_initialized || g_activity == nullptr || !env->IsSameObject(g_activity, activity)) {
+		return JNI_TRUE;
+	}
+	g_release_pending = false;
+	g_activity_paused = false;
+	return JNI_TRUE;
+}
+
+jboolean
+native_activity_destroyed(JNIEnv *env, jclass bootstrap, jobject activity)
+{
+	if (activity == nullptr) {
+		return JNI_FALSE;
+	}
+	std::lock_guard<std::mutex> lock(g_sdk_mutex);
+	if (!g_sdk_initialized) {
+		return g_sdk_release_succeeded ? JNI_TRUE : JNI_FALSE;
+	}
+	if (g_activity == nullptr || !env->IsSameObject(g_activity, activity)) {
+		return JNI_FALSE;
+	}
+	g_activity_paused = true;
+	if (g_release_pending) {
+		if (!release_qiyu_sdk(env, bootstrap)) {
+			return JNI_FALSE;
+		}
+	}
+	return g_sdk_release_succeeded ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean
+native_release(JNIEnv *env, jclass clazz)
+{
+	std::lock_guard<std::mutex> lock(g_sdk_mutex);
+	if (!g_sdk_initialized) {
+		return JNI_TRUE;
+	}
+	g_release_pending = true;
+	if (g_activity_paused) {
+		return release_qiyu_sdk(env, clazz) ? JNI_TRUE : JNI_FALSE;
+	}
+	if (g_schedule_release_method == nullptr) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Qiyu SDK release scheduler is unavailable");
+		return release_qiyu_sdk(env, clazz) ? JNI_TRUE : JNI_FALSE;
+	}
+	const jboolean scheduled = env->CallStaticBooleanMethod(clazz, g_schedule_release_method);
+	if (env->ExceptionCheck()) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Could not schedule Qiyu SDK release");
+		env->ExceptionClear();
+		return release_qiyu_sdk(env, clazz) ? JNI_TRUE : JNI_FALSE;
+	}
+	if (scheduled != JNI_TRUE) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Qiyu SDK release scheduling failed");
+		return release_qiyu_sdk(env, clazz) ? JNI_TRUE : JNI_FALSE;
+	}
+	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "Scheduled Qiyu SDK release after 500 ms");
+	return JNI_TRUE;
 }
 
 } // namespace
@@ -430,6 +566,20 @@ JNI_OnLoad(JavaVM *vm, void *)
 	jclass bootstrap = env->FindClass("org/freedesktop/monado/openxr_runtime/QiyuRuntimeBootstrap");
 	if (bootstrap == nullptr || env->ExceptionCheck()) {
 		env->ExceptionClear();
+		return JNI_ERR;
+	}
+	g_schedule_release_method = env->GetStaticMethodID(bootstrap, "scheduleQiyuSdkRelease", "()Z");
+	if (g_schedule_release_method == nullptr || env->ExceptionCheck()) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Could not find Qiyu SDK release scheduler");
+		env->ExceptionClear();
+		env->DeleteLocalRef(bootstrap);
+		return JNI_ERR;
+	}
+	g_sdk_released_method = env->GetStaticMethodID(bootstrap, "onQiyuSdkReleased", "()V");
+	if (g_sdk_released_method == nullptr || env->ExceptionCheck()) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Could not find Qiyu SDK release callback");
+		env->ExceptionClear();
+		env->DeleteLocalRef(bootstrap);
 		return JNI_ERR;
 	}
 
@@ -452,6 +602,14 @@ JNI_OnLoad(JavaVM *vm, void *)
 	     reinterpret_cast<void *>(native_submit_frame)},
 	    {const_cast<char *>("nativeEndVR"), const_cast<char *>("()Z"), reinterpret_cast<void *>(native_end_vr)},
 	    {const_cast<char *>("nativeRelease"), const_cast<char *>("()Z"), reinterpret_cast<void *>(native_release)},
+	    {const_cast<char *>("nativeReleaseIfPending"), const_cast<char *>("()Z"),
+	     reinterpret_cast<void *>(native_release_if_pending)},
+	    {const_cast<char *>("nativeActivityPaused"), const_cast<char *>("(Landroid/app/Activity;)Z"),
+	     reinterpret_cast<void *>(native_activity_paused)},
+	    {const_cast<char *>("nativeActivityResumed"), const_cast<char *>("(Landroid/app/Activity;)Z"),
+	     reinterpret_cast<void *>(native_activity_resumed)},
+	    {const_cast<char *>("nativeActivityDestroyed"), const_cast<char *>("(Landroid/app/Activity;)Z"),
+	     reinterpret_cast<void *>(native_activity_destroyed)},
 	};
 	const jint result = env->RegisterNatives(bootstrap, methods, sizeof(methods) / sizeof(methods[0]));
 	env->DeleteLocalRef(bootstrap);
