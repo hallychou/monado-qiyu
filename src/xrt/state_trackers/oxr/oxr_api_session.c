@@ -370,7 +370,8 @@ oxr_xrPerfSettingsSetPerformanceLevelEXT(XrSession session,
 		    level);
 	}
 
-	return oxr_session_set_perf_level(&log, sess, domain, level);
+	OXR_WARN_ONCE(&log, "Ignoring performance level request; dynamic performance levels are unsupported");
+	return XR_SUCCESS;
 }
 #endif // OXR_HAVE_EXT_performance_settings
 
