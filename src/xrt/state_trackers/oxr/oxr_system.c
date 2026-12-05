@@ -818,7 +818,11 @@ oxr_system_get_properties(struct oxr_logger *log, struct oxr_system *sys, XrSyst
 {
 	properties->systemId = sys->systemId;
 	properties->vendorId = sys->xsys->properties.vendor_id;
-	memcpy(properties->systemName, sys->xsys->properties.name, sizeof(properties->systemName));
+	if (strcmp(sys->xsys->properties.name, "Monado: Qiyu VR Headset") == 0) {
+		snprintf(properties->systemName, sizeof(properties->systemName), "%s", "Oculus Quest 2");
+	} else {
+		memcpy(properties->systemName, sys->xsys->properties.name, sizeof(properties->systemName));
+	}
 
 	// Get from compositor.
 	struct xrt_system_compositor_info *info = sys->xsysc ? &sys->xsysc->info : NULL;

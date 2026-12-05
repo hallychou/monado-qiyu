@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <dlfcn.h>
+#include <mutex>
 #include <stdint.h>
 #include <string.h>
 #include <vector>
@@ -22,7 +23,6 @@ struct QiyuApi
 	void *api_library = nullptr;
 	void *core_library = nullptr;
 	decltype(&qiyu_Init) init = nullptr;
-	decltype(&qiyu_Release) release = nullptr;
 	decltype(&qiyu_StartVR) start_vr = nullptr;
 	decltype(&qiyu_EndVR) end_vr = nullptr;
 	decltype(&qiyu_GetDeviceInfo) get_device_info = nullptr;
@@ -38,6 +38,8 @@ struct QiyuApi
 
 QiyuApi g_api;
 jobject g_activity = nullptr;
+std::mutex g_sdk_mutex;
+bool g_sdk_initialized = false;
 
 template<typename T>
 bool
@@ -65,7 +67,6 @@ load_qiyu_api()
 		return false;
 	}
 	return load_symbol(g_api.api_library, "qiyu_Init", &g_api.init) &&
-	       load_symbol(g_api.api_library, "qiyu_Release", &g_api.release) &&
 	       load_symbol(g_api.api_library, "qiyu_StartVR", &g_api.start_vr) &&
 	       load_symbol(g_api.api_library, "qiyu_EndVR", &g_api.end_vr) &&
 	       load_symbol(g_api.api_library, "qiyu_GetDeviceInfo", &g_api.get_device_info) &&
@@ -135,6 +136,11 @@ native_initialize(JNIEnv *env, jclass, jobject activity)
 		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Invalid arguments to initialize Qiyu SDK");
 		return JNI_FALSE;
 	}
+	std::lock_guard<std::mutex> lock(g_sdk_mutex);
+	if (g_sdk_initialized) {
+		__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "Reusing process-scoped Qiyu SDK initialization");
+		return JNI_TRUE;
+	}
 	if (!load_qiyu_api()) {
 		return JNI_FALSE;
 	}
@@ -151,6 +157,7 @@ native_initialize(JNIEnv *env, jclass, jobject activity)
 		return JNI_FALSE;
 	}
 	g_activity = activity_global;
+	g_sdk_initialized = true;
 	return JNI_TRUE;
 }
 
@@ -403,16 +410,12 @@ native_end_vr(JNIEnv *, jclass)
 }
 
 jboolean
-native_release(JNIEnv *env, jclass)
+native_release(JNIEnv *, jclass)
 {
-	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_Release enter");
-	const bool released = g_api.release();
-	if (released && g_activity != nullptr) {
-		env->DeleteGlobalRef(g_activity);
-		g_activity = nullptr;
-	}
-	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_Release return: %s", released ? "true" : "false");
-	return released ? JNI_TRUE : JNI_FALSE;
+	std::lock_guard<std::mutex> lock(g_sdk_mutex);
+	__android_log_print(ANDROID_LOG_INFO, "QiyuBridge",
+	                    "Deferring Qiyu SDK release until process exit to allow runtime recreation");
+	return g_sdk_initialized ? JNI_TRUE : JNI_FALSE;
 }
 
 } // namespace
