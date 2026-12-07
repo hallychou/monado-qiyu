@@ -24,7 +24,8 @@ import java.util.List;
 
 public final class QiyuRuntimeBootstrap {
     private static final String TAG = "QiyuRuntimeBootstrap";
-    private static final long QIYU_RELEASE_DELAY_MS = 500;
+    // Let OVRPlugin replace its pre-initialization instance before releasing the process-scoped SDK.
+    private static final long QIYU_RELEASE_DELAY_MS = 2000;
     private static final long RETURN_HOME_DELAY_MS = 175;
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final Runnable RELEASE_QIYU_SDK = QiyuRuntimeBootstrap::nativeReleaseIfPending;

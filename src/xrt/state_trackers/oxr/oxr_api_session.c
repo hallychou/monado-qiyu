@@ -116,7 +116,11 @@ oxr_xrBeginSession(XrSession session, const XrSessionBeginInfo *beginInfo)
 		return oxr_error(&log, XR_ERROR_SESSION_RUNNING, "Session is already running");
 	}
 
-	return oxr_session_begin(&log, sess, beginInfo);
+	oxr_log(&log, "Begin session requested with primaryViewConfigurationType=0x%x",
+	        (uint32_t)beginInfo->primaryViewConfigurationType);
+	XrResult ret = oxr_session_begin(&log, sess, beginInfo);
+	oxr_log(&log, "Begin session returned XrResult=%d", (int)ret);
+	return ret;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL
