@@ -1274,6 +1274,13 @@ RigCalibration::pushCameraSample(ConstellationTracker *tracker, const CameraSamp
 					continue;
 				}
 
+				if (num_points >= points2d.size()) {
+					RS_WARN(this,
+					        "Got too many blobs in observation! This is probably a matching bug.");
+					assert(!"unreachable");
+					break;
+				}
+
 				if constexpr (kOptimizeUndistortedPoints) {
 					points2d[num_points] = blob.center_undistorted;
 				} else {
@@ -1281,8 +1288,6 @@ RigCalibration::pushCameraSample(ConstellationTracker *tracker, const CameraSamp
 				}
 				points3d[num_points] = device->search_model->led_model->leds[index].position;
 				num_points++;
-
-				assert(num_points <= XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE);
 			}
 		}
 

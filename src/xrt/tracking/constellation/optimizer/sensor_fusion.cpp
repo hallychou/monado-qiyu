@@ -92,6 +92,12 @@ constructObservation(SensorFusion *fusion,
 				continue;
 			}
 
+			if (out_observation.num_points >= out_observation.points2d.size()) {
+				SF_WARN(fusion, "Got too many blobs in observation! This is probably a matching bug.");
+				assert(!"unreachable");
+				break;
+			}
+
 			if (kOptimizeUndistortedPoints) {
 				out_observation.points2d[out_observation.num_points] = blob.center_undistorted;
 			} else {
