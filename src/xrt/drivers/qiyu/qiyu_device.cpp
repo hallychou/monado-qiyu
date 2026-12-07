@@ -2353,7 +2353,9 @@ qiyu_controller_create(bool left, xrt_tracking_origin *origin)
 	    XRT_INPUT_TOUCH_THUMBSTICK_CLICK, XRT_INPUT_TOUCH_THUMBSTICK_TOUCH, XRT_INPUT_TOUCH_THUMBSTICK,
 	    XRT_INPUT_TOUCH_THUMBREST_TOUCH, XRT_INPUT_TOUCH_GRIP_POSE, XRT_INPUT_TOUCH_AIM_POSE};
 	auto *controller = U_DEVICE_ALLOCATE(QiyuController, U_DEVICE_ALLOC_TRACKING_NONE,
-	                                     sizeof(left_inputs) / sizeof(left_inputs[0]), 1);
+	                                     left ? sizeof(left_inputs) / sizeof(left_inputs[0])
+	                                          : sizeof(right_inputs) / sizeof(right_inputs[0]),
+	                                     1);
 	controller->base.name = XRT_DEVICE_TOUCH_CONTROLLER;
 	controller->base.device_type =
 	    left ? XRT_DEVICE_TYPE_LEFT_HAND_CONTROLLER : XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER;
