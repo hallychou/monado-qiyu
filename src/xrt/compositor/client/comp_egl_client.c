@@ -33,6 +33,14 @@
 #error "This file shouldn't be compiled without EGL"
 #endif
 
+#ifndef EGL_PROTECTED_CONTENT_EXT
+#define EGL_PROTECTED_CONTENT_EXT 0x32C0
+#endif
+
+#ifndef EGL_CONTEXT_OPENGL_NO_ERROR_KHR
+#define EGL_CONTEXT_OPENGL_NO_ERROR_KHR 0x31B3
+#endif
+
 
 /*
  *
@@ -205,6 +213,7 @@ struct egl_attrs
 	EGLint api;
 	EGLint major;
 	EGLint minor;
+	bool no_error;
 	bool compat_profile; // Only for desktop OpenGL
 	bool robust;
 	bool lose_context_on_reset;
@@ -240,6 +249,10 @@ make_egl_attrs(EGLint *attrs, size_t len, const struct egl_attrs *params)
 
 	ADD_PAIR(EGL_CONTEXT_MAJOR_VERSION, params->major);
 	ADD_PAIR(EGL_CONTEXT_MINOR_VERSION, params->minor);
+
+	if (params->no_error) {
+		ADD_PAIR(EGL_CONTEXT_OPENGL_NO_ERROR_KHR, EGL_TRUE);
+	}
 
 	if (params->api == EGL_OPENGL_API && params->compat_profile) {
 		ADD_PAIR(EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT);
@@ -312,23 +325,87 @@ create_context(
     EGLDisplay display, EGLConfig config, EGLContext app_context, EGLint api_type, EGLContext *out_our_context)
 {
 	EGLint old_api_type = eglQueryAPI();
+	EGLDisplay current_display = eglGetCurrentDisplay();
+	EGLContext current_context = eglGetCurrentContext();
+	EGL_DEBUG("EGL current on context-creation thread: display=%p context=%p app_context_current=%s "
+	          "api=0x%x",
+	          (void *)current_display, (void *)current_context,
+	          current_context == app_context ? "true" : "false", old_api_type);
+
+	EGLint app_context_type = 0;
+	EGLint app_context_version = 0;
+	EGLint app_context_minor_version = 0;
+	EGLint app_context_config_id = 0;
+	EGLint app_context_protected = 0;
+	EGLint app_context_flags = 0;
+	EGLint config_id = 0;
+	EGLBoolean queried_app_context_type =
+	    eglQueryContext(display, app_context, EGL_CONTEXT_CLIENT_TYPE, &app_context_type);
+	if (!queried_app_context_type) {
+		(void)eglGetError();
+	}
+	EGLBoolean queried_app_context_version =
+	    eglQueryContext(display, app_context, EGL_CONTEXT_CLIENT_VERSION, &app_context_version);
+	if (!queried_app_context_version) {
+		(void)eglGetError();
+	}
+	EGLBoolean queried_app_context_minor_version =
+	    eglQueryContext(display, app_context, EGL_CONTEXT_MINOR_VERSION_KHR, &app_context_minor_version);
+	if (!queried_app_context_minor_version) {
+		(void)eglGetError();
+	}
+	EGLBoolean queried_app_context_config_id =
+	    eglQueryContext(display, app_context, EGL_CONFIG_ID, &app_context_config_id);
+	if (!queried_app_context_config_id) {
+		(void)eglGetError();
+	}
+	EGLBoolean queried_app_context_protected =
+	    eglQueryContext(display, app_context, EGL_PROTECTED_CONTENT_EXT, &app_context_protected);
+	if (!queried_app_context_protected) {
+		(void)eglGetError();
+	}
+	EGLBoolean queried_app_context_flags =
+	    eglQueryContext(display, app_context, EGL_CONTEXT_FLAGS_KHR, &app_context_flags);
+	if (!queried_app_context_flags) {
+		(void)eglGetError();
+	}
+	EGLBoolean queried_config_id = eglGetConfigAttrib(display, config, EGL_CONFIG_ID, &config_id);
+	if (!queried_config_id) {
+		(void)eglGetError();
+	}
+	EGL_DEBUG("App EGL binding: display=%p config=%p context=%p", (void *)display, (void *)config,
+	          (void *)app_context);
+	EGL_DEBUG("App EGL context attrs: client_type=%s0x%x client_version=%s%d minor_version=%s%d "
+	          "context_config_id=%s%d binding_config_id=%s%d protected=%s%d flags=%s0x%x",
+	          queried_app_context_type ? "" : "unavailable/", app_context_type,
+	          queried_app_context_version ? "" : "unavailable/", app_context_version,
+	          queried_app_context_minor_version ? "" : "unavailable/", app_context_minor_version,
+	          queried_app_context_config_id ? "" : "unavailable/", app_context_config_id,
+	          queried_config_id ? "" : "unavailable/", config_id,
+	          queried_app_context_protected ? "" : "unavailable/", app_context_protected,
+	          queried_app_context_flags ? "" : "unavailable/", app_context_flags);
+	const char *display_extensions = eglQueryString(display, EGL_EXTENSIONS);
+	EGL_DEBUG("Display supports EGL_EXT_protected_content: %s",
+	          has_extension(display_extensions, "EGL_EXT_protected_content") ? "true" : "false");
 
 	eglBindAPI(api_type);
 	const char *api_string =
 	    api_type == EGL_OPENGL_API ? "opengl" : (api_type == EGL_OPENGL_ES_API ? "opengl_es" : "");
 
-	// Panfrost only supports 3.1
 	const EGLint major = 3;
 	const EGLint minor = 1;
+	EGL_DEBUG("Creating %s context version %d.%d", api_string, major, minor);
 
 	EGLint image_prio;
 	if (!eglQueryContext(display, app_context, EGL_CONTEXT_PRIORITY_LEVEL_IMG, &image_prio)) {
 		image_prio = 0;
 	}
+	EGL_DEBUG("App context priority level: 0x%x", image_prio);
 
 	const size_t attrs_len = 21;
-	EGLint attrs[4][attrs_len];
+	EGLint attrs[8][attrs_len];
 	int attrc = 0;
+	const bool supports_no_error = has_extension(display_extensions, "EGL_KHR_create_context_no_error");
 
 	struct egl_attrs build_attrs = {
 	    .api = api_type,
@@ -337,6 +414,7 @@ create_context(
 	    .compat_profile = true,
 	    .image_prio = image_prio,
 	};
+	EGL_DEBUG("App EGL create-context no-error support: %s", supports_no_error ? "true" : "false");
 
 	/* If the source context was created with robust and/or lose notify enabled,
 	 * then we need to enable it too or we get EGL_BAD_MATCH.
@@ -350,40 +428,46 @@ create_context(
 	 */
 	EGLint reset_strategy = get_reset_strategy(api_type, display, app_context);
 	EGL_DEBUG("Current reset strategy (%s): 0x%x", api_string, reset_strategy);
-	if (reset_strategy) {
-		build_attrs.lose_context_on_reset = (reset_strategy == EGL_LOSE_CONTEXT_ON_RESET);
+	for (int no_error_variant = 0; no_error_variant <= (supports_no_error ? 1 : 0); no_error_variant++) {
+		build_attrs.no_error = no_error_variant != 0;
+		if (reset_strategy) {
+			build_attrs.robust = false;
+			build_attrs.lose_context_on_reset = (reset_strategy == EGL_LOSE_CONTEXT_ON_RESET);
 
-		if (make_egl_attrs(attrs[attrc++], attrs_len, &build_attrs) == -1) {
-			return XRT_ERROR_OPENGL;
-		}
+			if (make_egl_attrs(attrs[attrc++], attrs_len, &build_attrs) == -1) {
+				return XRT_ERROR_OPENGL;
+			}
 
-		build_attrs.robust = true;
-		if (make_egl_attrs(attrs[attrc++], attrs_len, &build_attrs) == -1) {
-			return XRT_ERROR_OPENGL;
-		}
-	} else {
-		/* Try context with all optional features disabled first */
-		if (make_egl_attrs(attrs[attrc++], attrs_len, &build_attrs) == -1) {
-			return XRT_ERROR_OPENGL;
-		}
+			build_attrs.robust = true;
+			if (make_egl_attrs(attrs[attrc++], attrs_len, &build_attrs) == -1) {
+				return XRT_ERROR_OPENGL;
+			}
+		} else {
+			/* Try context with all optional features disabled first */
+			build_attrs.robust = false;
+			build_attrs.lose_context_on_reset = false;
+			if (make_egl_attrs(attrs[attrc++], attrs_len, &build_attrs) == -1) {
+				return XRT_ERROR_OPENGL;
+			}
 
-		/* Then, try all combination of robustness and lose notification */
-		build_attrs.robust = false;
-		build_attrs.lose_context_on_reset = true;
-		if (make_egl_attrs(attrs[attrc++], attrs_len, &build_attrs) == -1) {
-			return XRT_ERROR_OPENGL;
-		}
+			/* Then, try all combination of robustness and lose notification */
+			build_attrs.robust = false;
+			build_attrs.lose_context_on_reset = true;
+			if (make_egl_attrs(attrs[attrc++], attrs_len, &build_attrs) == -1) {
+				return XRT_ERROR_OPENGL;
+			}
 
-		build_attrs.robust = true;
-		build_attrs.lose_context_on_reset = false;
-		if (make_egl_attrs(attrs[attrc++], attrs_len, &build_attrs) == -1) {
-			return XRT_ERROR_OPENGL;
-		}
+			build_attrs.robust = true;
+			build_attrs.lose_context_on_reset = false;
+			if (make_egl_attrs(attrs[attrc++], attrs_len, &build_attrs) == -1) {
+				return XRT_ERROR_OPENGL;
+			}
 
-		build_attrs.robust = true;
-		build_attrs.lose_context_on_reset = true;
-		if (make_egl_attrs(attrs[attrc++], attrs_len, &build_attrs) == -1) {
-			return XRT_ERROR_OPENGL;
+			build_attrs.robust = true;
+			build_attrs.lose_context_on_reset = true;
+			if (make_egl_attrs(attrs[attrc++], attrs_len, &build_attrs) == -1) {
+				return XRT_ERROR_OPENGL;
+			}
 		}
 	}
 
@@ -410,6 +494,84 @@ create_context(
 	}
 
 	if (our_context == EGL_NO_CONTEXT) {
+		if (log_level == U_LOGGING_DEBUG) {
+			const EGLint minimal_attrs[] = {
+			    EGL_CONTEXT_MAJOR_VERSION_KHR, major, EGL_CONTEXT_MINOR_VERSION_KHR, minor, EGL_NONE};
+			if (current_context != EGL_NO_CONTEXT && current_context != app_context) {
+				EGLint current_config_id = 0;
+				EGLBoolean queried_current_config_id =
+				    eglQueryContext(display, current_context, EGL_CONFIG_ID, &current_config_id);
+				if (!queried_current_config_id) {
+					(void)eglGetError();
+				}
+				EGL_DEBUG("Thread-current context config ID: %s%d",
+				          queried_current_config_id ? "" : "unavailable/", current_config_id);
+				EGL_DEBUG("Probing shared context with thread-current context");
+				EGLContext probe_context = eglCreateContext(display, config, current_context, minimal_attrs);
+				if (probe_context != EGL_NO_CONTEXT) {
+					EGL_DEBUG("Thread-current shared context probe succeeded");
+					DESTROY_CONTEXT(display, probe_context);
+				} else {
+					const char *probe_error = egl_error_str(eglGetError());
+					EGL_DEBUG("Thread-current shared context probe failed: %s", probe_error);
+				}
+			}
+			EGL_DEBUG("Probing a share group using two fresh contexts");
+			EGLContext probe_context = eglCreateContext(display, config, EGL_NO_CONTEXT, minimal_attrs);
+			if (probe_context != EGL_NO_CONTEXT) {
+				EGLContext shared_probe_context =
+				    eglCreateContext(display, config, probe_context, minimal_attrs);
+				if (shared_probe_context != EGL_NO_CONTEXT) {
+					EGL_DEBUG("Fresh-context sharing probe succeeded");
+					DESTROY_CONTEXT(display, shared_probe_context);
+				} else {
+					const char *probe_error = egl_error_str(eglGetError());
+					EGL_DEBUG("Fresh-context sharing probe failed: %s", probe_error);
+				}
+				DESTROY_CONTEXT(display, probe_context);
+			} else {
+				const char *probe_error = egl_error_str(eglGetError());
+				EGL_DEBUG("Fresh base context probe failed: %s", probe_error);
+			}
+			const EGLint priority_attrs[][7] = {
+			    {EGL_CONTEXT_MAJOR_VERSION_KHR, major, EGL_CONTEXT_MINOR_VERSION_KHR, minor,
+			     EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_CONTEXT_PRIORITY_MEDIUM_IMG, EGL_NONE},
+			    {EGL_CONTEXT_MAJOR_VERSION_KHR, major, EGL_CONTEXT_MINOR_VERSION_KHR, minor,
+			     EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_CONTEXT_PRIORITY_HIGH_IMG, EGL_NONE},
+			};
+			const char *priority_names[] = {"medium", "high"};
+			for (size_t i = 0; i < ARRAY_SIZE(priority_attrs); i++) {
+				EGL_DEBUG("Probing app-context sharing with explicit %s priority", priority_names[i]);
+				probe_context = eglCreateContext(display, config, app_context, priority_attrs[i]);
+				if (probe_context != EGL_NO_CONTEXT) {
+					EGL_DEBUG("App-context sharing with explicit %s priority succeeded", priority_names[i]);
+					DESTROY_CONTEXT(display, probe_context);
+				} else {
+					const char *probe_error = egl_error_str(eglGetError());
+					EGL_DEBUG("App-context sharing with explicit %s priority failed: %s", priority_names[i],
+					          probe_error);
+				}
+			}
+			EGL_DEBUG("Probing shared context with only version attributes");
+			probe_context = eglCreateContext(display, config, app_context, minimal_attrs);
+			if (probe_context != EGL_NO_CONTEXT) {
+				EGL_DEBUG("Minimal shared context probe succeeded");
+				DESTROY_CONTEXT(display, probe_context);
+			} else {
+				const char *probe_error = egl_error_str(eglGetError());
+				EGL_DEBUG("Minimal shared context probe failed: %s", probe_error);
+			}
+
+			EGL_DEBUG("Probing unshared context with only version attributes");
+			probe_context = eglCreateContext(display, config, EGL_NO_CONTEXT, minimal_attrs);
+			if (probe_context != EGL_NO_CONTEXT) {
+				EGL_DEBUG("Minimal unshared context probe succeeded");
+				DESTROY_CONTEXT(display, probe_context);
+			} else {
+				const char *probe_error = egl_error_str(eglGetError());
+				EGL_DEBUG("Minimal unshared context probe failed: %s", probe_error);
+			}
+		}
 		EGL_ERROR("eglCreateContext (%s): %s", api_string, last_error);
 		return XRT_ERROR_OPENGL;
 	}
