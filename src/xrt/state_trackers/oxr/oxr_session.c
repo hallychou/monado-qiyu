@@ -513,6 +513,12 @@ oxr_session_begin(struct oxr_logger *log, struct oxr_session *sess, const XrSess
 		                 "Frame sync object refused to let us begin session, probably already running");
 	}
 
+	if (sess->state == XR_SESSION_STATE_READY) {
+		int64_t now = os_monotonic_get_ns();
+		XrTime now_xr = time_state_monotonic_to_ts_ns(sess->sys->inst->timekeeping, now);
+		oxr_session_change_state(log, sess, XR_SESSION_STATE_SYNCHRONIZED, now_xr);
+	}
+
 #ifdef OXR_HAVE_EXT_user_presence
 	struct xrt_device *xdev = GET_STATIC_XDEV_BY_ROLE(sess->sys, head);
 	if (extensions->EXT_user_presence && xdev->supported.presence && xdev->inputs) {
