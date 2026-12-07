@@ -201,6 +201,11 @@ if(XRT_FEATURE_OPENXR_HAND_TRACKING_EXT)
 		)
 endif()
 
+if(ANDROID AND XRT_BUILD_DRIVER_QIYU AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+	target_sources(st_oxr PRIVATE oxr_api_foveation_test_stub.c)
+	target_compile_definitions(st_oxr PRIVATE XRT_FEATURE_OPENXR_FOVEATION_TEST_STUB=1)
+endif()
+
 target_link_libraries(
 	st_oxr
 	PRIVATE

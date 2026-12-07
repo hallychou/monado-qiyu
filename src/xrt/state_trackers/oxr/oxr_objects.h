@@ -1765,6 +1765,15 @@ struct oxr_swapchain
 	//! Compositor swapchain.
 	struct xrt_swapchain *swapchain;
 
+#ifdef OXR_HAVE_FB_foveation
+	XrSwapchainStateFoveationFlagsFB foveation_flags;
+	XrFoveationProfileFB foveation_profile;
+#endif
+#ifdef OXR_HAVE_FB_swapchain_update_state_opengl_es
+	XrSwapchainStateSamplerOpenGLESFB sampler_state;
+	bool sampler_state_initialized;
+#endif
+
 	//! Swapchain size.
 	uint32_t width, height;
 
@@ -1817,6 +1826,20 @@ struct oxr_swapchain
 
 	XrResult (*release_image)(struct oxr_logger *, struct oxr_swapchain *, const XrSwapchainImageReleaseInfo *);
 };
+
+#ifdef OXR_HAVE_FB_foveation
+struct oxr_foveation_profile_fb
+{
+	struct oxr_handle_base handle;
+	struct oxr_session *sess;
+};
+
+static inline XrFoveationProfileFB
+oxr_foveation_profile_fb_to_openxr(struct oxr_foveation_profile_fb *profile)
+{
+	return XRT_CAST_PTR_TO_OXR_HANDLE(XrFoveationProfileFB, profile);
+}
+#endif
 
 /*!
  * The reference-counted data of an action set.

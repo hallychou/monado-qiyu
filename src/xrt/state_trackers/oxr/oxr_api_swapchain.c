@@ -24,7 +24,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 
+static atomic_uint g_create_swapchain_trace_count;
+static atomic_uint g_enumerate_swapchain_images_trace_count;
+static atomic_uint g_acquire_swapchain_image_trace_count;
+static atomic_uint g_wait_swapchain_image_trace_count;
+static atomic_uint g_release_swapchain_image_trace_count;
 
 XRAPI_ATTR XrResult XRAPI_CALL
 oxr_xrEnumerateSwapchainFormats(XrSession session,
@@ -76,6 +82,13 @@ oxr_xrCreateSwapchain(XrSession session, const XrSwapchainCreateInfo *createInfo
 	OXR_VERIFY_SESSION_NOT_LOST(&log, sess);
 	if (sess->compositor == NULL) {
 		return oxr_error(&log, XR_ERROR_VALIDATION_FAILURE, "Is illegal in headless sessions");
+	}
+	unsigned int trace_index =
+	    atomic_fetch_add_explicit(&g_create_swapchain_trace_count, 1, memory_order_relaxed);
+	if (trace_index < 8) {
+		oxr_log(&log, "Frame trace: xrCreateSwapchain entered (%ux%u format=%" PRId64 " samples=%u)",
+		        createInfo != NULL ? createInfo->width : 0, createInfo != NULL ? createInfo->height : 0,
+		        createInfo != NULL ? createInfo->format : 0, createInfo != NULL ? createInfo->sampleCount : 0);
 	}
 	OXR_VERIFY_ARG_TYPE_AND_NOT_NULL(&log, createInfo, XR_TYPE_SWAPCHAIN_CREATE_INFO);
 	OXR_VERIFY_ARG_NOT_NULL(&log, out_swapchain);
@@ -213,12 +226,19 @@ oxr_xrCreateSwapchain(XrSession session, const XrSwapchainCreateInfo *createInfo
 
 	ret = sess->create_swapchain(&log, sess, createInfo, &sc);
 	if (ret != XR_SUCCESS) {
+		if (trace_index < 8) {
+			oxr_log(&log, "Frame trace: xrCreateSwapchain returned %d", ret);
+		}
 		return ret;
 	}
 
 	*out_swapchain = oxr_swapchain_to_openxr(sc);
 
-	return oxr_session_success_result(sess);
+	ret = oxr_session_success_result(sess);
+	if (trace_index < 8) {
+		oxr_log(&log, "Frame trace: xrCreateSwapchain returned %d", ret);
+	}
+	return ret;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL
@@ -245,19 +265,31 @@ oxr_xrEnumerateSwapchainImages(XrSwapchain swapchain,
 	struct oxr_logger log;
 	OXR_VERIFY_SWAPCHAIN_AND_INIT_LOG(&log, swapchain, sc, "xrEnumerateSwapchainImages");
 	OXR_VERIFY_SESSION_NOT_LOST(&log, sc->sess);
+	unsigned int trace_index =
+	    atomic_fetch_add_explicit(&g_enumerate_swapchain_images_trace_count, 1, memory_order_relaxed);
+	if (trace_index < 8) {
+		oxr_log(&log, "Frame trace: xrEnumerateSwapchainImages entered (capacity=%u)", imageCapacityInput);
+	}
 	struct xrt_swapchain *xsc = sc->swapchain;
 
 	if (imageCountOutput != NULL) {
 		*imageCountOutput = xsc->image_count;
 	}
 	if (imageCapacityInput == 0) {
+		if (trace_index < 8) {
+			oxr_log(&log, "Frame trace: xrEnumerateSwapchainImages returned 0 (count=%u)", xsc->image_count);
+		}
 		return XR_SUCCESS;
 	}
 	if (imageCapacityInput < xsc->image_count) {
 		return oxr_error(&log, XR_ERROR_SIZE_INSUFFICIENT, "(imageCapacityInput == %u)", imageCapacityInput);
 	}
 
-	return sc->enumerate_images(&log, sc, xsc->image_count, images);
+	XrResult ret = sc->enumerate_images(&log, sc, xsc->image_count, images);
+	if (trace_index < 8) {
+		oxr_log(&log, "Frame trace: xrEnumerateSwapchainImages returned %d (count=%u)", ret, xsc->image_count);
+	}
+	return ret;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL
@@ -272,7 +304,14 @@ oxr_xrAcquireSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageAcquire
 	OXR_VERIFY_ARG_TYPE_CAN_BE_NULL(&log, acquireInfo, XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO);
 	OXR_VERIFY_ARG_NOT_NULL(&log, index);
 
-	return sc->acquire_image(&log, sc, acquireInfo, index);
+	unsigned int trace_index =
+	    atomic_fetch_add_explicit(&g_acquire_swapchain_image_trace_count, 1, memory_order_relaxed);
+	XrResult ret = sc->acquire_image(&log, sc, acquireInfo, index);
+	if (trace_index < 8) {
+		oxr_log(&log, "Frame trace: xrAcquireSwapchainImage returned %d (index=%u)", ret,
+		        ret == XR_SUCCESS ? *index : 0);
+	}
+	return ret;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL
@@ -286,7 +325,13 @@ oxr_xrWaitSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageWaitInfo *
 	OXR_VERIFY_SESSION_NOT_LOST(&log, sc->sess);
 	OXR_VERIFY_ARG_TYPE_AND_NOT_NULL(&log, waitInfo, XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO);
 
-	return sc->wait_image(&log, sc, waitInfo);
+	unsigned int trace_index =
+	    atomic_fetch_add_explicit(&g_wait_swapchain_image_trace_count, 1, memory_order_relaxed);
+	XrResult ret = sc->wait_image(&log, sc, waitInfo);
+	if (trace_index < 8) {
+		oxr_log(&log, "Frame trace: xrWaitSwapchainImage returned %d", ret);
+	}
+	return ret;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL
@@ -300,5 +345,11 @@ oxr_xrReleaseSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageRelease
 	OXR_VERIFY_SESSION_NOT_LOST(&log, sc->sess);
 	OXR_VERIFY_ARG_TYPE_CAN_BE_NULL(&log, releaseInfo, XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO);
 
-	return sc->release_image(&log, sc, releaseInfo);
+	unsigned int trace_index =
+	    atomic_fetch_add_explicit(&g_release_swapchain_image_trace_count, 1, memory_order_relaxed);
+	XrResult ret = sc->release_image(&log, sc, releaseInfo);
+	if (trace_index < 8) {
+		oxr_log(&log, "Frame trace: xrReleaseSwapchainImage returned %d", ret);
+	}
+	return ret;
 }

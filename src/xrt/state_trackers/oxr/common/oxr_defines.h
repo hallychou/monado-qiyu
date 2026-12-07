@@ -38,6 +38,7 @@ extern "C" {
 #define OXR_XR_DEBUG_BTRACKER                         (*(uint64_t *)"oxrbtra\0")
 // body tracker (BD/PICO)
 #define OXR_XR_DEBUG_BTRACKER_BD                      (*(uint64_t *)"oxrbtbd\0")
+#define OXR_XR_DEBUG_FOVEATION_PROFILE                (*(uint64_t *)"oxrfovp\0")
 #define OXR_XR_DEBUG_XDEVLIST                         (*(uint64_t *)"oxrxdli\0")
 // plane detection
 #define OXR_XR_DEBUG_PLANEDET                         (*(uint64_t *)"oxrplan\0")

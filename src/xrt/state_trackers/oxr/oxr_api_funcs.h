@@ -610,6 +610,19 @@ XRAPI_ATTR XrResult XRAPI_CALL
 oxr_xrPassthroughStartFB(XrPassthroughFB passthrough);
 #endif
 
+#ifdef OXR_HAVE_FB_foveation
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrCreateFoveationProfileFB(XrSession session,
+                               const XrFoveationProfileCreateInfoFB *createInfo,
+                               XrFoveationProfileFB *profile);
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrDestroyFoveationProfileFB(XrFoveationProfileFB profile);
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrUpdateSwapchainFB(XrSwapchain swapchain, const XrSwapchainStateBaseHeaderFB *state);
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrGetSwapchainStateFB(XrSwapchain swapchain, XrSwapchainStateBaseHeaderFB *state);
+#endif
+
 #ifdef OXR_HAVE_HTC_facial_tracking
 //! OpenXR API function @ep{xrCreateFacialTrackerHTC}
 XRAPI_ATTR XrResult XRAPI_CALL

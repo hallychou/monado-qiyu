@@ -12,6 +12,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#endif
 
 #include "math/m_space.h"
 #include "xrt/xrt_compiler.h"
@@ -29,6 +33,10 @@
 #include "oxr_handle_base.h"
 #include "oxr_chain.h"
 #include "oxr_roles.h"
+
+static atomic_uint g_wait_frame_trace_count;
+static atomic_uint g_begin_frame_trace_count;
+static atomic_uint g_end_frame_trace_count;
 
 
 XRAPI_ATTR XrResult XRAPI_CALL
@@ -77,6 +85,19 @@ oxr_xrDestroySession(XrSession session)
 	struct oxr_instance *inst;
 	struct oxr_logger log;
 	OXR_VERIFY_SESSION_AND_INIT_LOG(&log, session, sess, "xrDestroySession");
+#if defined(__ANDROID__)
+	const void *caller = __builtin_return_address(0);
+	Dl_info caller_info = {0};
+	const bool caller_resolved = dladdr(caller, &caller_info) != 0;
+	oxr_log(&log,
+	        "Frame trace: xrDestroySession called (state=%d frame_started=%d active_wait_frames=%d caller=%s+0x%zx)",
+	        sess->state, sess->frame_started, sess->active_wait_frames,
+	        caller_resolved ? caller_info.dli_fname : "<unknown>",
+	        caller_resolved ? (size_t)((uintptr_t)caller - (uintptr_t)caller_info.dli_fbase) : (size_t)0);
+#else
+	oxr_log(&log, "Frame trace: xrDestroySession called (state=%d frame_started=%d active_wait_frames=%d)",
+	        sess->state, sess->frame_started, sess->active_wait_frames);
+#endif
 
 	/*
 	 * Remove from session list, holding the lock also waits for any
@@ -151,7 +172,19 @@ oxr_xrWaitFrame(XrSession session, const XrFrameWaitInfo *frameWaitInfo, XrFrame
 	OXR_VERIFY_ARG_TYPE_AND_NOT_NULL(&log, frameState, XR_TYPE_FRAME_STATE);
 	OXR_VERIFY_ARG_NOT_NULL(&log, frameState);
 
-	return oxr_session_frame_wait(&log, sess, frameState);
+	unsigned int wait_frame_trace_index =
+	    atomic_fetch_add_explicit(&g_wait_frame_trace_count, 1, memory_order_relaxed);
+	if (wait_frame_trace_index < 8) {
+		oxr_log(&log, "Frame trace: xrWaitFrame entered");
+	}
+
+	XrResult res = oxr_session_frame_wait(&log, sess, frameState);
+	if (wait_frame_trace_index < 8) {
+		oxr_log(&log, "Frame trace: xrWaitFrame returned %d (shouldRender=%u)", res,
+		        res == XR_SUCCESS ? frameState->shouldRender : XR_FALSE);
+	}
+
+	return res;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL
@@ -167,7 +200,16 @@ oxr_xrBeginFrame(XrSession session, const XrFrameBeginInfo *frameBeginInfo)
 	// NULL explicitly allowed here because it's a basically empty struct.
 	OXR_VERIFY_ARG_TYPE_CAN_BE_NULL(&log, frameBeginInfo, XR_TYPE_FRAME_BEGIN_INFO);
 
+	unsigned int begin_frame_trace_index =
+	    atomic_fetch_add_explicit(&g_begin_frame_trace_count, 1, memory_order_relaxed);
+	if (begin_frame_trace_index < 8) {
+		oxr_log(&log, "Frame trace: xrBeginFrame entered");
+	}
+
 	XrResult res = oxr_session_frame_begin(&log, sess);
+	if (begin_frame_trace_index < 8) {
+		oxr_log(&log, "Frame trace: xrBeginFrame returned %d", res);
+	}
 
 #ifdef XRT_FEATURE_RENDERDOC
 	if (sess->sys->inst->rdoc_api) {
@@ -215,7 +257,16 @@ oxr_xrEndFrame(XrSession session, const XrFrameEndInfo *frameEndInfo)
 	}
 #endif
 
+	unsigned int end_frame_trace_index =
+	    atomic_fetch_add_explicit(&g_end_frame_trace_count, 1, memory_order_relaxed);
+	if (end_frame_trace_index < 8) {
+		oxr_log(&log, "Frame trace: xrEndFrame called with layerCount=%u", frameEndInfo->layerCount);
+	}
+
 	XrResult res = oxr_session_frame_end(&log, sess, frameEndInfo);
+	if (end_frame_trace_index < 8) {
+		oxr_log(&log, "Frame trace: xrEndFrame returned %d", res);
+	}
 
 	return res;
 }
