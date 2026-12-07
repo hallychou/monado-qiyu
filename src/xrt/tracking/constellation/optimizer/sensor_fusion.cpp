@@ -320,49 +320,6 @@ collectImuSamplesForRange(Device &device,
 	return ImuCollectResult::Lapped;
 }
 
-struct StaticCameraObservationCostFunctor
-{
-	camera_model params;
-	DeviceObservation observation;
-	Eigen::Transform<float, 3, Eigen::Isometry> Tcv_cam_world;
-
-	template <typename T>
-	bool
-	operator()(const T *const keyframe_parameters, //
-	           T *residuals) const                 //
-	{
-		const Pose<T> predicted_T_world_model{
-		    Map<const Vector<T, Pose<T>::kNumParameters>>(keyframe_parameters),
-		};
-
-		const auto predicted_T_cam_model = Tcv_cam_world.cast<T>() * predicted_T_world_model.toTransform();
-
-		const Quaternion<T> Q_cam_model(predicted_T_cam_model.rotation());
-
-		for (size_t i = 0; i < observation.num_points; i++) {
-			const auto blob_position_2d = map_vec2(this->observation.points2d[i]).cast<T>();
-			const auto T_model_led = map_vec3(this->observation.points3d[i]).cast<T>();
-
-			Map<Vector2<T>> residual(residuals + (i * kNumLedResiduals));
-			computeLedResidual<T>(params,                              //
-			                      predicted_T_cam_model.translation(), //
-			                      Q_cam_model,                         //
-			                      blob_position_2d,                    //
-			                      T_model_led,                         //
-			                      residual);                           //
-
-			residual /= T(kBlobPositionSigmaPixels);
-		}
-
-		return true;
-	}
-};
-
-typedef ceres::AutoDiffCostFunction<StaticCameraObservationCostFunctor,       //
-                                    ceres::DYNAMIC,                           //
-                                    PoseWithVelocity<double>::kNumParameters> //
-    StaticCameraObservationCostFunction;
-
 /*!
  * Evaluates @p inner's residuals where the states actually are, but its jacobians at the points those states are
  * anchored at.
@@ -1237,11 +1194,8 @@ struct SensorFusionProblem
 {
 	ParameterBlocks parameter_blocks;
 
-	/*!
-	 * The camera losses, keyed by the residual count they were sized for. Borrowed by the problem rather than
-	 * owned by it, so they have to outlive it.
-	 */
-	std::map<int, ceres::HuberLoss> camera_losses;
+	//! Borrowed by the problem, so they have to outlive it.
+	CameraLossCache camera_losses;
 
 	ceres::Problem problem;
 
@@ -1275,6 +1229,7 @@ struct SensorFusionProblem
 
 	SensorFusionProblem()
 	    : parameter_blocks(),           //
+	      camera_losses(),              //
 	      quaternion_manifold(),        //
 	      pose_with_velocity_manifold() //
 	{}
@@ -1542,23 +1497,6 @@ struct SensorFusionProblem
 
 			this->parameter_blocks.keyframes[slot].releaseAnchor();
 		}
-	}
-
-	/*!
-	 * The Huber loss for a camera factor carrying `num_residuals` residuals, allocating it on first use.
-	 */
-	ceres::LossFunction &
-	cameraLossForResidualCount(int num_residuals)
-	{
-		const auto it = this->camera_losses.find(num_residuals);
-		if (it != this->camera_losses.end()) {
-			return it->second;
-		}
-
-		const double dof = static_cast<double>(num_residuals);
-		const double threshold = std::sqrt(dof + (kCameraHuberDeltaSigmas * std::sqrt(2.0 * dof)));
-
-		return this->camera_losses.try_emplace(num_residuals, threshold).first->second;
 	}
 
 	/*!
@@ -1852,21 +1790,16 @@ struct SensorFusionProblem
 
 				auto &keyframe_block = parameter_blocks.keyframes[keyframe_idx];
 
-				xrt_pose Tcv_cam_world;
-				math_pose_invert(&observation.Tcv_world_cam, &Tcv_cam_world);
-
 				const int num_residuals = static_cast<int>(observation.num_points) * kNumLedResiduals;
-				ceres::LossFunction &camera_loss = this->cameraLossForResidualCount(num_residuals);
+				ceres::LossFunction &camera_loss = this->camera_losses.forResidualCount(num_residuals);
 
 				blocks.keyframe_marginalization_residuals[keyframe_idx].push_back(
-				    problem.AddResidualBlock(                        //
-				        anchorJacobians(                             //
-				            new StaticCameraObservationCostFunction( //
-				                new StaticCameraObservationCostFunctor{
-				                    camera.params,
-				                    observation,
-				                    isometryFromPose(Tcv_cam_world),
-				                },              //
+				    problem.AddResidualBlock(                       //
+				        anchorJacobians(                            //
+				            new FixedCameraObservationCostFunction( //
+				                new FixedCameraObservationCostFunctor(
+				                    camera.params, cameraObservationLeds(observation),
+				                    observation.Tcv_world_cam),
 				                num_residuals), //
 				            {{keyframe_block.anchorData(), &this->pose_with_velocity_manifold}}),
 				        &camera_loss,            //

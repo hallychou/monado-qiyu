@@ -213,120 +213,6 @@ public: // Methods
 	}
 };
 
-//! A single LED observation
-struct CameraObservationLed
-{
-	xrt_vec2 point2d;
-	xrt_vec3 point3d;
-};
-
-/*!
- * Writes the whitened reprojection residuals for every LED of one observation, two per LED.
- *
- * The whole observation is one factor rather than one per LED, so that a pose recovered from a bad constellation
- * match is robustified as the single mistake it is: its LEDs are individually well localized and all wrong in the
- * same direction, which is exactly the case a per-LED loss cannot see.
- */
-template <typename T>
-void
-computeCameraObservationResiduals(const camera_model &params,
-                                  const std::span<const CameraObservationLed> &leds,
-                                  const Eigen::Transform<T, 3, Eigen::Isometry> &predicted_T_world_camera,
-                                  const Eigen::Transform<T, 3, Eigen::Isometry> &predicted_T_world_model,
-                                  T *residuals)
-{
-	const auto predicted_T_camera_world = predicted_T_world_camera.inverse();
-	const auto predicted_T_camera_model = predicted_T_camera_world * predicted_T_world_model;
-
-	const Quaternion<T> Q_cam_model(predicted_T_camera_model.rotation());
-
-	for (size_t i = 0; i < leds.size(); i++) {
-		const CameraObservationLed &led = leds[i];
-
-		const Vector2<T> blob_position_2d(T(led.point2d.x), T(led.point2d.y));
-		const Vector3<T> T_model_led(T(led.point3d.x), T(led.point3d.y), T(led.point3d.z));
-
-		Map<Vector2<T>> residual(residuals + (i * kNumLedResiduals));
-		computeLedResidual<T>(                      //
-		    params,                                 //
-		    predicted_T_camera_model.translation(), //
-		    Q_cam_model,                            //
-		    blob_position_2d,                       //
-		    T_model_led,                            //
-		    residual);                              //
-
-		residual /= T(kBlobPositionSigmaPixels);
-	}
-}
-
-/*
- *
- * Cost functors
- *
- */
-
-//! Camera observation with a fixed-pose camera.
-struct FixedCameraObservationCostFunctor
-{
-	camera_model params;
-	std::vector<CameraObservationLed> leds;
-	xrt_pose Tcv_world_cam;
-
-	template <typename T>
-	bool
-	operator()(const T *const keyframe_parameters, T *residuals) const
-	{
-		const Pose<T> predicted_T_world_model{
-		    Map<const Vector<T, Pose<T>::kNumParameters>>(keyframe_parameters)};
-
-		computeCameraObservationResiduals<T>(                //
-		    this->params,                                    //
-		    this->leds,                                      //
-		    isometryFromPose(this->Tcv_world_cam).cast<T>(), //
-		    predicted_T_world_model.toTransform(),           //
-		    residuals);                                      //
-
-		return true;
-	}
-};
-
-typedef ceres::AutoDiffCostFunction<FixedCameraObservationCostFunctor,        //
-                                    ceres::DYNAMIC,                           //
-                                    PoseWithVelocity<double>::kNumParameters> //
-    FixedCameraObservationCostFunction;
-
-//! Camera observation against a camera whose parameter space is a full pose.
-struct DynamicCameraObservationCostFunctor
-{
-	camera_model params;
-	std::vector<CameraObservationLed> leds;
-
-	template <typename T>
-	bool
-	operator()(const T *const keyframe_parameters, const T *const camera_parameters, T *residuals) const
-	{
-		const Pose<T> predicted_T_world_model{
-		    Map<const Vector<T, Pose<T>::kNumParameters>>(keyframe_parameters)};
-
-		const Pose<T> predicted_T_world_camera{
-		    Map<const Vector<T, Pose<T>::kNumParameters>>(camera_parameters)};
-
-		computeCameraObservationResiduals<T>(       //
-		    this->params,                           //
-		    this->leds,                             //
-		    predicted_T_world_camera.toTransform(), //
-		    predicted_T_world_model.toTransform(),  //
-		    residuals);                             //
-
-		return true;
-	}
-};
-
-typedef ceres::AutoDiffCostFunction<DynamicCameraObservationCostFunctor,      //
-                                    ceres::DYNAMIC,                           //
-                                    PoseWithVelocity<double>::kNumParameters, //
-                                    Pose<double>::kNumParameters>             //
-    DynamicCameraObservationCostFunction;
 
 /*!
  * Holds everything the solve needs: the observations, how each camera is parameterized, and the parameter blocks
@@ -350,12 +236,8 @@ struct RigCalibrationProblem
 	std::vector<ceres::ResidualBlockId> imu_residual_blocks;
 	std::vector<ceres::ResidualBlockId> camera_residual_blocks;
 
-	/*!
-	 * The camera losses, keyed by the residual count they were sized for. Borrowed by the problem rather than
-	 * owned by it, so they have to outlive it. The problem is built from this and torn down
-	 * first. Map nodes are stable, so handing out references to them is safe as more are added.
-	 */
-	std::map<int, ceres::HuberLoss> camera_losses;
+	//! Borrowed by the problem, which is torn down first.
+	CameraLossCache camera_losses;
 
 	RigCalibrationProblem(const std::vector<DeviceKeyframe> &keyframes,
 	                      const std::vector<CameraDescription> &cameras)
@@ -404,23 +286,6 @@ struct RigCalibrationProblem
 		}
 
 		this->parameter_blocks = ParameterBlocks(this->cameras, static_cast<int>(keyframes.size()));
-	}
-
-	/*!
-	 * The Huber loss for a camera factor carrying `num_residuals` residuals, allocating it on first use.
-	 */
-	ceres::LossFunction &
-	cameraLossForResidualCount(int num_residuals)
-	{
-		const auto it = this->camera_losses.find(num_residuals);
-		if (it != this->camera_losses.end()) {
-			return it->second;
-		}
-
-		const double dof = static_cast<double>(num_residuals);
-		const double threshold = std::sqrt(dof + (kCameraHuberDeltaSigmas * std::sqrt(2.0 * dof)));
-
-		return this->camera_losses.try_emplace(num_residuals, threshold).first->second;
 	}
 
 	/*!
@@ -546,21 +411,14 @@ struct RigCalibrationProblem
 
 				double *keyframe_block = blocks.keyframes.at(keyframe).data();
 
-				std::vector<CameraObservationLed> leds;
-				leds.reserve(camera_sample.num_points);
-				for (size_t i = 0; i < camera_sample.num_points; i++) {
-					leds.push_back({
-					    .point2d = camera_sample.points2d[i],
-					    .point3d = camera_sample.points3d[i],
-					});
-				}
+				std::vector<CameraObservationLed> leds = cameraObservationLeds(camera_sample);
 
 				if (leds.empty()) {
 					continue;
 				}
 
 				const int num_residuals = static_cast<int>(leds.size()) * kNumLedResiduals;
-				ceres::LossFunction &camera_loss = this->cameraLossForResidualCount(num_residuals);
+				ceres::LossFunction &camera_loss = this->camera_losses.forResidualCount(num_residuals);
 
 				if (camera_description.is_2dof_camera || camera_description.dynamic) {
 					// Solved camera, the 2dof one is held to pitch and roll by its manifold.
