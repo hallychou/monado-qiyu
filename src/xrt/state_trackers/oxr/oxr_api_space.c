@@ -98,6 +98,17 @@ is_reference_space_type_supported(struct oxr_logger *log,
 	                 xr_ref_space_to_string(referenceSpaceType));
 }
 
+static XrReferenceSpaceType
+normalize_legacy_reference_space_type(XrReferenceSpaceType referenceSpaceType)
+{
+	// OVRPlugin may send the legacy Oculus eye-level/floor-level values without enabling the extension.
+	switch ((int)referenceSpaceType) {
+	case 1000043000: return XR_REFERENCE_SPACE_TYPE_LOCAL;
+	case 1000043001: return XR_REFERENCE_SPACE_TYPE_STAGE;
+	default: return referenceSpaceType;
+	}
+}
+
 
 /*
  *
@@ -164,6 +175,7 @@ oxr_xrGetReferenceSpaceBoundsRect(XrSession session, XrReferenceSpaceType refere
 	OXR_VERIFY_SESSION_NOT_LOST(&log, sess);
 	OXR_VERIFY_ARG_NOT_NULL(&log, bounds);
 
+	referenceSpaceType = normalize_legacy_reference_space_type(referenceSpaceType);
 	ret = is_reference_space_type_valid(&log, sess->sys, "referenceSpaceType", referenceSpaceType);
 	if (ret != XR_SUCCESS) {
 		return ret;
@@ -191,8 +203,16 @@ oxr_xrCreateReferenceSpace(XrSession session, const XrReferenceSpaceCreateInfo *
 	OXR_VERIFY_ARG_TYPE_AND_NOT_NULL(&log, createInfo, XR_TYPE_REFERENCE_SPACE_CREATE_INFO);
 	OXR_VERIFY_POSE(&log, createInfo->poseInReferenceSpace);
 
+	XrReferenceSpaceCreateInfo normalized_create_info = *createInfo;
+	normalized_create_info.referenceSpaceType =
+	    normalize_legacy_reference_space_type(createInfo->referenceSpaceType);
+	if (normalized_create_info.referenceSpaceType != createInfo->referenceSpaceType) {
+		oxr_log(&log, "Mapped legacy reference space type 0x%08x to 0x%08x",
+		        (uint32_t)createInfo->referenceSpaceType, (uint32_t)normalized_create_info.referenceSpaceType);
+	}
+
 	ret = is_reference_space_type_valid(&log, sess->sys, "createInfo->referenceSpaceType",
-	                                    createInfo->referenceSpaceType);
+	                                    normalized_create_info.referenceSpaceType);
 	if (ret != XR_SUCCESS) {
 		// The CTS currently requires us to return XR_ERROR_REFERENCE_SPACE_UNSUPPORTED.
 		if (sess->sys->inst->quirks.no_validation_error_in_create_ref_space &&
@@ -204,12 +224,12 @@ oxr_xrCreateReferenceSpace(XrSession session, const XrReferenceSpaceCreateInfo *
 	}
 
 	ret = is_reference_space_type_supported(&log, sess->sys, "createInfo->referenceSpaceType",
-	                                        createInfo->referenceSpaceType);
+	                                        normalized_create_info.referenceSpaceType);
 	if (ret != XR_SUCCESS) {
 		return ret;
 	}
 
-	ret = oxr_space_reference_create(&log, sess, createInfo, &spc);
+	ret = oxr_space_reference_create(&log, sess, &normalized_create_info, &spc);
 	if (ret != XR_SUCCESS) {
 		return ret;
 	}
