@@ -40,6 +40,11 @@ option(
 	"If XRT_OPENXR_INSTALL_ABSOLUTE_RUNTIME_PATH is off, use a relative path from the manifest to the runtime."
 	ON
 	)
+option(
+	XRT_BUILD_QIYU_DIRECT_SUBMIT
+	"Enable experimental direct Qiyu frame submission (bypasses the compositor color-conversion path)."
+	OFF
+	)
 if(NOT WIN32 AND NOT ANDROID)
 	option(
 		XRT_OPENXR_INSTALL_ACTIVE_RUNTIME

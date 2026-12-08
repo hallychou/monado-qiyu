@@ -40,6 +40,7 @@
 
 #ifdef XRT_BUILD_DRIVER_QIYU
 #include "qiyu/qiyu_interface.h"
+#include "util/comp_swapchain.h"
 #endif
 
 #ifdef XRT_FEATURE_WINDOW_PEEK
@@ -1448,6 +1449,159 @@ dispatch_compute(struct comp_renderer *r,
  *
  */
 
+#if defined(XRT_BUILD_DRIVER_QIYU) && defined(XRT_BUILD_QIYU_DIRECT_SUBMIT)
+static bool
+qiyu_color_scale_bias_is_identity(const struct xrt_layer_data *data)
+{
+	const float epsilon = 0.00001f;
+	return fabsf(data->color_scale.r - 1.0f) <= epsilon && fabsf(data->color_scale.g - 1.0f) <= epsilon &&
+	       fabsf(data->color_scale.b - 1.0f) <= epsilon && fabsf(data->color_scale.a - 1.0f) <= epsilon &&
+	       fabsf(data->color_bias.r) <= epsilon && fabsf(data->color_bias.g) <= epsilon &&
+	       fabsf(data->color_bias.b) <= epsilon && fabsf(data->color_bias.a) <= epsilon;
+}
+
+static bool
+qiyu_direct_projection_is_eligible(struct comp_compositor *c,
+                                   struct xrt_swapchain **out_swapchain,
+                                   uint32_t *out_image_index,
+                                   VkFormat *out_format,
+                                   struct xrt_fov out_fovs[2],
+                                   bool *out_flip_y,
+                                   const char **out_reason)
+{
+	if (c->base.layer_accum.layer_count != 1) {
+		*out_reason = "requires exactly one composition layer";
+		return false;
+	}
+	if (c->base.layer_accum.data.env_blend_mode != XRT_BLEND_MODE_OPAQUE) {
+		*out_reason = "requires opaque environment blend mode";
+		return false;
+	}
+
+	const struct comp_layer *layer = &c->base.layer_accum.layers[0];
+	if (layer->data.type != XRT_LAYER_PROJECTION || layer->data.view_count != 2 || c->nr.view_count != 2 ||
+	    layer->data.proj.chroma_key.curve > 0.0f) {
+		*out_reason = "requires one unmodified two-view projection layer";
+		static bool logged_qiyu_projection_reject = false;
+		if (!logged_qiyu_projection_reject) {
+			U_LOG_W("Qiyu direct reject: layers=%u env_blend=%d type=%d flags=0x%x layer_views=%u "
+			        "device_views=%u flip_y=%d chroma_curve=%.6f",
+			        c->base.layer_accum.layer_count,
+			        c->base.layer_accum.data.env_blend_mode,
+			        layer->data.type,
+			        (unsigned int)layer->data.flags,
+			        layer->data.view_count,
+			        c->nr.view_count,
+			        layer->data.flip_y,
+			        layer->data.type == XRT_LAYER_PROJECTION ? layer->data.proj.chroma_key.curve : 0.0f);
+			if (layer->data.type == XRT_LAYER_PROJECTION) {
+				const struct xrt_layer_projection_view_data *left = &layer->data.proj.v[0];
+				const struct xrt_layer_projection_view_data *right = &layer->data.proj.v[1];
+				const struct xrt_swapchain *swapchain = layer->sc_array[0];
+				uint32_t width = 0;
+				uint32_t height = 0;
+				uint32_t array_size = 0;
+				if (swapchain != NULL) {
+					const struct xrt_swapchain_create_info *info = &comp_swapchain((struct xrt_swapchain *)swapchain)->vkic.info;
+					width = info->width;
+					height = info->height;
+					array_size = info->array_size;
+				}
+				U_LOG_W("Qiyu direct reject views: sc0=%p sc1=%p image_count=%u image_size=%ux%u array_size=%u "
+				        "left=(image=%u array=%u rect=%d,%d,%d,%d norm=%.5f,%.5f,%.5f,%.5f) "
+				        "right=(image=%u array=%u rect=%d,%d,%d,%d norm=%.5f,%.5f,%.5f,%.5f)",
+				        (const void *)layer->sc_array[0],
+				        (const void *)layer->sc_array[1],
+				        swapchain != NULL ? swapchain->image_count : 0,
+				        width,
+				        height,
+				        array_size,
+				        left->sub.image_index,
+				        left->sub.array_index,
+				        left->sub.rect.offset.w,
+				        left->sub.rect.offset.h,
+				        left->sub.rect.extent.w,
+				        left->sub.rect.extent.h,
+				        left->sub.norm_rect.x,
+				        left->sub.norm_rect.y,
+				        left->sub.norm_rect.w,
+				        left->sub.norm_rect.h,
+				        right->sub.image_index,
+				        right->sub.array_index,
+				        right->sub.rect.offset.w,
+				        right->sub.rect.offset.h,
+				        right->sub.rect.extent.w,
+				        right->sub.rect.extent.h,
+				        right->sub.norm_rect.x,
+				        right->sub.norm_rect.y,
+				        right->sub.norm_rect.w,
+				        right->sub.norm_rect.h);
+			}
+			logged_qiyu_projection_reject = true;
+		}
+		return false;
+	}
+
+	const uint32_t allowed_flags = XRT_LAYER_COMPOSITION_CORRECT_CHROMATIC_ABERRATION_BIT |
+	                               XRT_LAYER_COMPOSITION_COLOR_BIAS_SCALE;
+	const uint32_t layer_flags = (uint32_t)layer->data.flags;
+	const uint32_t unsupported_flags = layer_flags & ~allowed_flags;
+	const bool has_color_scale_bias = (layer_flags & XRT_LAYER_COMPOSITION_COLOR_BIAS_SCALE) != 0;
+	if (unsupported_flags != 0 || (has_color_scale_bias && !qiyu_color_scale_bias_is_identity(&layer->data))) {
+		*out_reason = unsupported_flags != 0 ? "unsupported composition flags" : "non-identity color scale/bias";
+		static bool logged_qiyu_flag_reject = false;
+		if (!logged_qiyu_flag_reject) {
+			U_LOG_W("Qiyu direct reject flags: flags=0x%x unsupported=0x%x color_scale=(%.5f,%.5f,%.5f,%.5f) "
+			        "color_bias=(%.5f,%.5f,%.5f,%.5f)",
+			        layer_flags,
+			        unsupported_flags,
+			        layer->data.color_scale.r,
+			        layer->data.color_scale.g,
+			        layer->data.color_scale.b,
+			        layer->data.color_scale.a,
+			        layer->data.color_bias.r,
+			        layer->data.color_bias.g,
+			        layer->data.color_bias.b,
+			        layer->data.color_bias.a);
+			logged_qiyu_flag_reject = true;
+		}
+		return false;
+	}
+
+	const struct xrt_swapchain *left_swapchain = layer->sc_array[0];
+	const struct xrt_swapchain *right_swapchain = layer->sc_array[1];
+	const struct xrt_layer_projection_view_data *left = &layer->data.proj.v[0];
+	const struct xrt_layer_projection_view_data *right = &layer->data.proj.v[1];
+	if (left_swapchain == NULL || left_swapchain != right_swapchain ||
+	    left->sub.image_index != right->sub.image_index || left->sub.array_index != 0 ||
+	    right->sub.array_index != 1 || left->sub.image_index >= left_swapchain->image_count) {
+		*out_reason = "requires both eyes in the same two-layer swapchain image";
+		return false;
+	}
+
+	const float epsilon = 0.000001f;
+	const struct xrt_normalized_rect full = {0.0f, 0.0f, 1.0f, 1.0f};
+	const struct xrt_normalized_rect *rects[] = {&left->sub.norm_rect, &right->sub.norm_rect};
+	for (size_t i = 0; i < sizeof(rects) / sizeof(rects[0]); ++i) {
+		const struct xrt_normalized_rect *rect = rects[i];
+		if (fabsf(rect->x - full.x) > epsilon || fabsf(rect->y - full.y) > epsilon ||
+		    fabsf(rect->w - full.w) > epsilon || fabsf(rect->h - full.h) > epsilon) {
+			*out_reason = "requires full-frame eye rectangles";
+			return false;
+		}
+	}
+
+	*out_swapchain = layer->sc_array[0];
+	*out_image_index = left->sub.image_index;
+	*out_format = comp_swapchain(layer->sc_array[0])->vkic.info.format;
+	out_fovs[0] = left->fov;
+	out_fovs[1] = right->fov;
+	*out_flip_y = layer->data.flip_y;
+	*out_reason = "projection is eligible";
+	return true;
+}
+#endif
+
 XRT_CHECK_RESULT xrt_result_t
 comp_renderer_draw(struct comp_renderer *r)
 {
@@ -1455,6 +1609,14 @@ comp_renderer_draw(struct comp_renderer *r)
 
 	struct comp_target *ct = r->c->target;
 	struct comp_compositor *c = r->c;
+
+#ifdef XRT_BUILD_DRIVER_QIYU
+	static bool logged_qiyu_renderer_entry = false;
+	if (!logged_qiyu_renderer_entry) {
+		U_LOG_W("Qiyu compositor renderer entered");
+		logged_qiyu_renderer_entry = true;
+	}
+#endif
 
 	// Check that we don't have any bad data.
 	assert(!comp_frame_is_invalid_locked(&c->frame.waited));
@@ -1467,7 +1629,15 @@ comp_renderer_draw(struct comp_renderer *r)
 	comp_target_mark_begin(ct, c->frame.rendering.id, os_monotonic_get_ns());
 
 	// Are we ready to render? No - skip rendering.
-	if (!comp_target_check_ready(r->c->target)) {
+	const bool target_ready = comp_target_check_ready(r->c->target);
+#ifdef XRT_BUILD_DRIVER_QIYU
+	static int last_qiyu_target_ready = -1;
+	if ((int)target_ready != last_qiyu_target_ready) {
+		U_LOG_W("Qiyu compositor target ready=%d", target_ready);
+		last_qiyu_target_ready = target_ready;
+	}
+#endif
+	if (!target_ready) {
 		// Need to emulate rendering for the timing.
 		//! @todo This should be discard.
 		comp_target_mark_submit_begin(ct, c->frame.rendering.id, os_monotonic_get_ns());
@@ -1481,6 +1651,59 @@ comp_renderer_draw(struct comp_renderer *r)
 	comp_target_flush(ct);
 
 	comp_target_update_timings(ct);
+
+#if defined(XRT_BUILD_DRIVER_QIYU) && defined(XRT_BUILD_QIYU_DIRECT_SUBMIT)
+	const bool qiyu_direct_output_enabled = qiyu_driver_output_enabled();
+	const bool qiyu_has_no_acquired_buffer = r->acquired_buffer < 0;
+	const int qiyu_direct_gate = (qiyu_direct_output_enabled ? 2 : 0) | (qiyu_has_no_acquired_buffer ? 1 : 0);
+	static int last_qiyu_direct_gate = -1;
+	if (qiyu_direct_gate != last_qiyu_direct_gate) {
+		U_LOG_W("Qiyu direct-submit gate: output_enabled=%d acquired_buffer=%d",
+		        qiyu_direct_output_enabled, r->acquired_buffer);
+		last_qiyu_direct_gate = qiyu_direct_gate;
+	}
+	if (qiyu_has_no_acquired_buffer && qiyu_direct_output_enabled) {
+		struct xrt_swapchain *swapchain = NULL;
+		uint32_t image_index = 0;
+		VkFormat format = VK_FORMAT_UNDEFINED;
+		struct xrt_fov fovs[2] = {0};
+		bool flip_y = false;
+		const char *direct_status = NULL;
+		bool direct_submitted = false;
+		if (qiyu_direct_projection_is_eligible(
+		        c, &swapchain, &image_index, &format, fovs, &flip_y, &direct_status)) {
+			if (!renderer_retire_all_qiyu_frames(r)) {
+				direct_status = "could not retire prior Qiyu output frames";
+			} else {
+				static bool logged_direct_path_try = false;
+				if (!logged_direct_path_try) {
+					U_LOG_W("DIRECT_PATH_TRY: swapchain=%p image_index=%u", (void *)swapchain, image_index);
+					logged_direct_path_try = true;
+				}
+				direct_submitted = qiyu_driver_submit_direct_projection(
+				    swapchain, image_index, c->frame.rendering.id, format, fovs, flip_y);
+				static bool logged_direct_path_result = false;
+				if (!logged_direct_path_result) {
+					U_LOG_W("DIRECT_PATH_RENDERER_RESULT: ret=%d", direct_submitted);
+					logged_direct_path_result = true;
+				}
+				direct_status = direct_submitted ? "direct projection submitted" :
+				                                  "driver rejected the direct projection";
+			}
+		}
+		static const char *last_direct_status = NULL;
+		if (direct_status != last_direct_status) {
+			U_LOG_W("Qiyu direct-submit status: %s", direct_status);
+			last_direct_status = direct_status;
+		}
+		if (direct_submitted) {
+			comp_target_mark_submit_begin(ct, c->frame.rendering.id, os_monotonic_get_ns());
+			comp_target_mark_submit_end(ct, c->frame.rendering.id, os_monotonic_get_ns());
+			comp_frame_clear_locked(&c->frame.rendering);
+			return XRT_SUCCESS;
+		}
+	}
+#endif
 
 	int32_t qiyu_slot = -1;
 	bool qiyu_output_enabled = false;

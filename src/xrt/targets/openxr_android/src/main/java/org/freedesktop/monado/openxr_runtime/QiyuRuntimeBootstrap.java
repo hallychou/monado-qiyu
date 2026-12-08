@@ -326,6 +326,8 @@ public final class QiyuRuntimeBootstrap {
     public static native boolean nativeStartVR(long nativeWindow, float[] trackingOffset);
     public static native boolean nativeSubmitFrame(int leftTexture, int rightTexture, float[] pose,
                                                    long[] metadata, float deltaTime);
+    public static native boolean nativeSubmitDirectFrame(int texture, float[] pose, long[] metadata,
+                                                          float deltaTime, boolean flipY);
     public static native boolean nativeEndVR();
     public static native boolean nativeRelease();
     public static native boolean nativeReleaseIfPending();

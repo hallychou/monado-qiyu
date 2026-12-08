@@ -12,6 +12,8 @@
 
 struct vk_bundle;
 struct xrt_device;
+struct xrt_fov;
+struct xrt_swapchain;
 struct xrt_tracking_origin;
 
 #define QIYU_OUTPUT_SLOT_COUNT 4
@@ -53,6 +55,16 @@ qiyu_driver_get_output_image(int32_t slot, uint32_t eye);
 
 bool
 qiyu_driver_submit_output_slot(int32_t slot, int64_t frame_id);
+
+// Experimental path for a full-frame, two-layer GLES projection swapchain.
+bool
+qiyu_driver_submit_direct_projection(
+    struct xrt_swapchain *swapchain,
+    uint32_t image_index,
+    int64_t frame_id,
+    VkFormat format,
+    const struct xrt_fov *fovs,
+    bool flip_y);
 
 void
 qiyu_driver_cancel_output_slot(int32_t slot);

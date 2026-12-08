@@ -38,6 +38,9 @@
 #include <stdlib.h>
 #include <assert.h>
 
+#ifdef XR_USE_PLATFORM_ANDROID
+#include <dlfcn.h>
+#endif
 
 
 /*
@@ -1807,6 +1810,24 @@ oxr_session_frame_end(struct oxr_logger *log, struct oxr_session *sess, const Xr
 
 	struct xrt_compositor *xc = sess->compositor;
 
+#ifdef XR_USE_PLATFORM_ANDROID
+	static bool logged_layer_commit_target = false;
+	if (!logged_layer_commit_target) {
+		if (xc == NULL) {
+			oxr_log(log, "REAL_LAYER_COMMIT_FN: no compositor attached (headless session)");
+		} else {
+			Dl_info info = {0};
+			int resolved = dladdr((void *)xc->layer_commit, &info);
+			oxr_log(log,
+			        "REAL_LAYER_COMMIT_FN: ptr=%p base=%p symbol=%s module=%s",
+			        (void *)xc->layer_commit,
+			        resolved ? info.dli_fbase : NULL,
+			        resolved && info.dli_sname != NULL ? info.dli_sname : "?",
+			        resolved && info.dli_fname != NULL ? info.dli_fname : "?");
+		}
+		logged_layer_commit_target = true;
+	}
+#endif
 
 	int64_t now = os_monotonic_get_ns();
 	XrTime now_xr = time_state_monotonic_to_ts_ns(sess->sys->inst->timekeeping, now);

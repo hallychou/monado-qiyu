@@ -20,7 +20,7 @@
 #include "xrt/xrt_tracking.h"
 #include "xrt/xrt_compositor.h"
 
-#include <GLES2/gl2.h>
+#include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -40,6 +40,7 @@
 #include <mutex>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <unistd.h>
 
 namespace {
@@ -82,9 +83,24 @@ struct OutputImage
 	GLuint texture = 0;
 };
 
+struct DirectImageUse
+{
+	xrt_swapchain *swapchain = nullptr;
+	uint32_t image_index = 0;
+};
+
+struct DirectTexture
+{
+	AHardwareBuffer *buffer = nullptr;
+	EGLImageKHR egl_image = EGL_NO_IMAGE_KHR;
+	GLuint texture = 0;
+	bool srgb = false;
+};
+
 struct OutputSlot
 {
 	OutputImage eyes[QIYU_OUTPUT_EYE_COUNT];
+	DirectImageUse direct_use{};
 	OutputSlotState state = OutputSlotState::Free;
 	uint64_t generation = 0;
 	bool ever_used = false;
@@ -98,6 +114,10 @@ struct OutputPacket
 	VkFence vk_fence = VK_NULL_HANDLE;
 	uint64_t fence_wait_ns = 0;
 	bool used_cpu_fence = false;
+	bool direct = false;
+	AHardwareBuffer *direct_buffer = nullptr;
+	bool srgb = false;
+	bool flip_y = false;
 	FrameSnapshot snapshot{};
 };
 
@@ -115,6 +135,7 @@ struct Runtime
 	jmethodID get_controller_data_method = nullptr;
 	jmethodID start_controller_vibration_method = nullptr;
 	jmethodID submit_frame_method = nullptr;
+	jmethodID submit_direct_frame_method = nullptr;
 	jmethodID start_vr_method = nullptr;
 	jmethodID end_vr_method = nullptr;
 	jmethodID release_method = nullptr;
@@ -131,6 +152,8 @@ struct Runtime
 	PFNEGLWAITSYNCKHRPROC wait_sync = nullptr;
 	PFNEGLDESTROYSYNCKHRPROC destroy_sync = nullptr;
 	PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target_texture = nullptr;
+	PFNGLEGLIMAGETARGETTEXSTORAGEEXTPROC image_target_texture_storage = nullptr;
+	std::unordered_map<AHardwareBuffer *, DirectTexture> direct_textures;
 	size_t snapshot_index = 0;
 	int32_t previous_in_flight_slot = kInvalidOutputSlot;
 	uint64_t output_generation = 0;
@@ -146,6 +169,7 @@ struct Runtime
 	bool output_init_complete = false;
 	bool output_init_succeeded = false;
 	bool output_initialized = false;
+	bool egl_srgb_image_available = false;
 	bool native_fence_sync_available = false;
 	bool first_frame_submitted = false;
 	bool output_state_logged = false;
@@ -169,6 +193,17 @@ struct Runtime
 };
 
 Runtime g_runtime;
+
+void
+release_direct_image_use(DirectImageUse &use)
+{
+	if (use.swapchain == nullptr) {
+		return;
+	}
+	xrt_swapchain_dec_image_use(use.swapchain, use.image_index);
+	xrt_swapchain_reference(&use.swapchain, nullptr);
+	use.image_index = 0;
+}
 
 void
 driver_cancel_output_slot(int32_t slot_index);
@@ -292,6 +327,7 @@ cache_bridge_methods(JNIEnv *env)
 	    {"nativeGetControllerData", "([F[I)Z", &g_runtime.get_controller_data_method},
 	    {"startControllerVibrationOnUiThread", "(IFF)Z", &g_runtime.start_controller_vibration_method},
 	    {"nativeSubmitFrame", "(II[F[JF)Z", &g_runtime.submit_frame_method},
+	    {"nativeSubmitDirectFrame", "(I[F[JFZ)Z", &g_runtime.submit_direct_frame_method},
 	    {"nativeStartVR", "(J[F)Z", &g_runtime.start_vr_method},
 	    {"nativeEndVR", "()Z", &g_runtime.end_vr_method},
 	    {"nativeRelease", "()Z", &g_runtime.release_method},
@@ -555,6 +591,20 @@ has_egl_extension(const char *extensions, const char *name)
 void
 destroy_output_gl(EGLDisplay display)
 {
+	for (auto &entry : g_runtime.direct_textures) {
+		DirectTexture &image = entry.second;
+		if (image.texture != 0) {
+			glDeleteTextures(1, &image.texture);
+		}
+		if (image.egl_image != EGL_NO_IMAGE_KHR && g_runtime.destroy_image != nullptr) {
+			g_runtime.destroy_image(display, image.egl_image);
+		}
+		if (image.buffer != nullptr) {
+			AHardwareBuffer_release(image.buffer);
+		}
+	}
+	g_runtime.direct_textures.clear();
+
 	for (OutputSlot &slot : g_runtime.output_slots) {
 		for (OutputImage &image : slot.eyes) {
 			if (image.texture != 0) {
@@ -575,6 +625,8 @@ create_output_gl(EGLDisplay display, EGLint egl_major, EGLint egl_minor, bool *o
 	*out_native_fence_sync = false;
 	const char *extensions = eglQueryString(display, EGL_EXTENSIONS);
 	const bool has_native_buffer = has_egl_extension(extensions, "EGL_ANDROID_image_native_buffer");
+	g_runtime.egl_srgb_image_available =
+	    has_egl_extension(extensions, "EGL_KHR_gl_colorspace") || egl_major > 1 || (egl_major == 1 && egl_minor >= 5);
 	const bool has_native_fence = has_egl_extension(extensions, "EGL_ANDROID_native_fence_sync");
 	const bool has_khr_wait_sync = has_egl_extension(extensions, "EGL_KHR_wait_sync");
 	const bool has_core_wait_sync = egl_major > 1 || (egl_major == 1 && egl_minor >= 5);
@@ -594,6 +646,11 @@ create_output_gl(EGLDisplay display, EGLint egl_major, EGLint egl_minor, bool *o
 	g_runtime.destroy_image = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
 	g_runtime.image_target_texture =
 	    reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+	g_runtime.image_target_texture_storage = nullptr;
+	if (has_egl_extension(gl_extensions, "GL_EXT_EGL_image_storage")) {
+		g_runtime.image_target_texture_storage = reinterpret_cast<PFNGLEGLIMAGETARGETTEXSTORAGEEXTPROC>(
+		    eglGetProcAddress("glEGLImageTargetTexStorageEXT"));
+	}
 	if (g_runtime.get_native_client_buffer == nullptr || g_runtime.create_image == nullptr ||
 	    g_runtime.destroy_image == nullptr || g_runtime.image_target_texture == nullptr) {
 		U_LOG_E("Could not load the EGL image entry points");
@@ -654,6 +711,80 @@ create_output_gl(EGLDisplay display, EGLint egl_major, EGLint egl_minor, bool *o
 			U_LOG_W("Bound Qiyu output AHardwareBuffer at slot %zu eye %zu", slot_index, eye_index);
 		}
 	}
+	return true;
+}
+
+bool
+get_direct_texture(EGLDisplay display, AHardwareBuffer *buffer, bool srgb, GLuint *out_texture)
+{
+	if (buffer == nullptr || out_texture == nullptr || g_runtime.image_target_texture_storage == nullptr) {
+		return false;
+	}
+	auto existing = g_runtime.direct_textures.find(buffer);
+	if (existing != g_runtime.direct_textures.end()) {
+		if (existing->second.srgb != srgb) {
+			U_LOG_E("A cached Qiyu direct texture was requested with a different color space");
+			return false;
+		}
+		*out_texture = existing->second.texture;
+		return true;
+	}
+	if (srgb && !g_runtime.egl_srgb_image_available) {
+		return false;
+	}
+
+	static bool logged_direct_texture_colorspace = false;
+	if (!logged_direct_texture_colorspace) {
+		U_LOG_W("DIRECT_PATH_EGL_COLORSPACE: srgb=%d attribute=%s",
+		        srgb,
+		        srgb ? "EGL_GL_COLORSPACE_SRGB_KHR" : "default linear");
+		logged_direct_texture_colorspace = true;
+	}
+
+	AHardwareBuffer_Desc desc{};
+	AHardwareBuffer_describe(buffer, &desc);
+	if (desc.layers != 2 || desc.format != AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM ||
+	    (desc.usage & AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE) == 0 ||
+	    (desc.usage & AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT) != 0) {
+		return false;
+	}
+
+	EGLClientBuffer client_buffer = g_runtime.get_native_client_buffer(buffer);
+	if (client_buffer == nullptr) {
+		U_LOG_E("eglGetNativeClientBufferANDROID failed for a direct Qiyu swapchain image");
+		return false;
+	}
+	const EGLint linear_image_attributes[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+	const EGLint srgb_image_attributes[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_GL_COLORSPACE_KHR,
+	                                        EGL_GL_COLORSPACE_SRGB_KHR, EGL_NONE};
+	DirectTexture image{};
+	image.egl_image = g_runtime.create_image(display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, client_buffer,
+	                                         srgb ? srgb_image_attributes : linear_image_attributes);
+	if (image.egl_image == EGL_NO_IMAGE_KHR) {
+		U_LOG_E("eglCreateImageKHR failed for a direct Qiyu swapchain image: 0x%x", eglGetError());
+		return false;
+	}
+
+	glGenTextures(1, &image.texture);
+	glBindTexture(GL_TEXTURE_2D_ARRAY, image.texture);
+	glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	g_runtime.image_target_texture_storage(GL_TEXTURE_2D_ARRAY, image.egl_image, nullptr);
+	glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+	if (glGetError() != GL_NO_ERROR) {
+		U_LOG_E("Could not bind a direct swapchain AHardwareBuffer to a GLES texture array");
+		glDeleteTextures(1, &image.texture);
+		g_runtime.destroy_image(display, image.egl_image);
+		return false;
+	}
+
+	AHardwareBuffer_acquire(buffer);
+	image.buffer = buffer;
+	image.srgb = srgb;
+	*out_texture = image.texture;
+	g_runtime.direct_textures.emplace(buffer, image);
 	return true;
 }
 
@@ -761,6 +892,49 @@ call_submit_frame(JNIEnv *env, const OutputPacket &packet, const FrameSnapshot &
 	return success;
 }
 
+bool
+call_submit_direct_frame(
+    JNIEnv *env, EGLDisplay display, const OutputPacket &packet, const FrameSnapshot &snapshot, float delta_time)
+{
+	GLuint texture = 0;
+	if (env == nullptr || !get_direct_texture(display, packet.direct_buffer, packet.srgb, &texture)) {
+		return false;
+	}
+
+	jfloatArray pose = env->NewFloatArray(7);
+	jlongArray metadata = env->NewLongArray(4);
+	if (pose == nullptr || metadata == nullptr || !check_jni_result(env, "allocate direct frame pose")) {
+		if (pose != nullptr) {
+			env->DeleteLocalRef(pose);
+		}
+		if (metadata != nullptr) {
+			env->DeleteLocalRef(metadata);
+		}
+		return false;
+	}
+
+	const jfloat pose_values[] = {snapshot.head_pose.pose.position.x, snapshot.head_pose.pose.position.y,
+	                              snapshot.head_pose.pose.position.z, snapshot.head_pose.pose.rotation.x,
+	                              snapshot.head_pose.pose.rotation.y, snapshot.head_pose.pose.rotation.z,
+	                              snapshot.head_pose.pose.rotation.w};
+	const jlong metadata_values[] = {snapshot.head_pose.poseStatus,
+	                                 static_cast<jlong>(snapshot.head_pose.poseTimeStampNs),
+	                                 static_cast<jlong>(snapshot.head_pose.poseFetchTimeNs),
+	                                 static_cast<jlong>(snapshot.head_pose.expectedDisplayTimeNs)};
+	env->SetFloatArrayRegion(pose, 0, 7, pose_values);
+	env->SetLongArrayRegion(metadata, 0, 4, metadata_values);
+	bool success = check_jni_result(env, "write direct frame pose");
+	if (success) {
+		const jboolean result = env->CallStaticBooleanMethod(
+		    g_runtime.java_class, g_runtime.submit_direct_frame_method, static_cast<jint>(texture), pose,
+		    metadata, static_cast<jfloat>(delta_time), packet.flip_y ? JNI_TRUE : JNI_FALSE);
+		success = result == JNI_TRUE && check_jni_result(env, "nativeSubmitDirectFrame");
+	}
+	env->DeleteLocalRef(pose);
+	env->DeleteLocalRef(metadata);
+	return success;
+}
+
 void
 qiyu_fence_worker()
 {
@@ -813,6 +987,7 @@ qiyu_fence_worker()
 		packet.fence_wait_ns = os_monotonic_get_ns() - fence_wait_start_ns;
 
 		bool queued_ready_packet = false;
+		DirectImageUse released_direct_use{};
 		{
 			std::lock_guard<std::mutex> lock(g_runtime.mutex);
 			OutputSlot &slot = g_runtime.output_slots[packet.slot];
@@ -822,10 +997,13 @@ qiyu_fence_worker()
 				queued_ready_packet = true;
 			} else {
 				slot.state = OutputSlotState::Free;
+				released_direct_use = slot.direct_use;
+				slot.direct_use = {};
 			}
 			g_runtime.fence_worker_stage = OutputWorkerStage::Idle;
 			g_runtime.fence_worker_frame_id = -1;
 		}
+		release_direct_image_use(released_direct_use);
 		if (!queued_ready_packet && packet.fence_fd >= 0) {
 			close(packet.fence_fd);
 		}
@@ -939,6 +1117,8 @@ qiyu_worker(ANativeWindow *window)
 			bool initialize_output = false;
 			uint32_t stale_frames_dropped = 0;
 			bool released_stale_slot = false;
+			std::array<DirectImageUse, kOutputSlotCount> stale_direct_uses{};
+			size_t stale_direct_use_count = 0;
 			{
 				std::unique_lock<std::mutex> lock(g_runtime.mutex);
 				g_runtime.condition.wait(lock, [] {
@@ -954,7 +1134,8 @@ qiyu_worker(ANativeWindow *window)
 				} else {
 					while (g_runtime.ready_output_queue.size() > 1) {
 						const OutputPacket &stale_packet = g_runtime.ready_output_queue.front();
-						if (!stale_packet.used_cpu_fence && !native_fence_is_signaled(stale_packet.fence_fd)) {
+						if (!stale_packet.used_cpu_fence &&
+						    !native_fence_is_signaled(stale_packet.fence_fd)) {
 							break;
 						}
 						OutputPacket discarded = stale_packet;
@@ -962,7 +1143,13 @@ qiyu_worker(ANativeWindow *window)
 						if (discarded.fence_fd >= 0) {
 							close(discarded.fence_fd);
 						}
-						g_runtime.output_slots[discarded.slot].state = OutputSlotState::Free;
+						OutputSlot &stale_slot = g_runtime.output_slots[discarded.slot];
+						stale_slot.state = OutputSlotState::Free;
+						if (stale_slot.direct_use.swapchain != nullptr) {
+							stale_direct_uses[stale_direct_use_count++] =
+							    stale_slot.direct_use;
+							stale_slot.direct_use = {};
+						}
 						++stale_frames_dropped;
 						released_stale_slot = true;
 					}
@@ -974,10 +1161,15 @@ qiyu_worker(ANativeWindow *window)
 					snapshot = packet.snapshot;
 					if (!g_runtime.first_output_packet_received) {
 						g_runtime.first_output_packet_received = true;
-						U_LOG_W("Qiyu submit thread received its first output packet (frame id %lld)",
-						        static_cast<long long>(packet.frame_id));
+						U_LOG_W(
+						    "Qiyu submit thread received its first output packet (frame id "
+						    "%lld)",
+						    static_cast<long long>(packet.frame_id));
 					}
 				}
+			}
+			for (size_t i = 0; i < stale_direct_use_count; ++i) {
+				release_direct_image_use(stale_direct_uses[i]);
 			}
 			if (released_stale_slot) {
 				g_runtime.condition.notify_all();
@@ -987,7 +1179,8 @@ qiyu_worker(ANativeWindow *window)
 				const uint64_t now_ns = os_monotonic_get_ns();
 				if (now_ns - g_runtime.last_stale_output_log_ns >= 1000000000) {
 					g_runtime.last_stale_output_log_ns = now_ns;
-					U_LOG_W("Qiyu submit worker dropped stale ready frames=%u", stale_frames_dropped_since_log);
+					U_LOG_W("Qiyu submit worker dropped stale ready frames=%u",
+					        stale_frames_dropped_since_log);
 					stale_frames_dropped_since_log = 0;
 				}
 			}
@@ -1035,13 +1228,19 @@ qiyu_worker(ANativeWindow *window)
 					}
 				}
 				if (log_submit_start) {
-					U_LOG_W("Calling qiyu_SubmitFrame for the first composed frame %lld",
+					U_LOG_W("Calling qiyu_SubmitFrame for the first %s frame %lld",
+					        packet.direct ? "direct" : "composed",
 					        static_cast<long long>(packet.frame_id));
 				}
 				const uint64_t qiyu_call_start_ns = os_monotonic_get_ns();
 				ScopedJNIEnv scoped_env(g_runtime.vm);
-				submitted = scoped_env.get() != nullptr &&
-				            call_submit_frame(scoped_env.get(), packet, snapshot, delta_time);
+				if (scoped_env.get() != nullptr) {
+					submitted =
+					    packet.direct
+					        ? call_submit_direct_frame(scoped_env.get(), display, packet, snapshot,
+					                                   delta_time)
+					        : call_submit_frame(scoped_env.get(), packet, snapshot, delta_time);
+				}
 				const uint64_t qiyu_call_end_ns = os_monotonic_get_ns();
 				bool log_submit_return = false;
 				{
@@ -1054,7 +1253,8 @@ qiyu_worker(ANativeWindow *window)
 					g_runtime.output_worker_frame_id = -1;
 				}
 				if (log_submit_return) {
-					U_LOG_W("qiyu_SubmitFrame returned for the first composed frame: accepted=%d", submitted);
+					U_LOG_W("qiyu_SubmitFrame returned for the first composed frame: accepted=%d",
+					        submitted);
 				}
 				if (timing_window_start_ns == 0) {
 					timing_window_start_ns = qiyu_call_start_ns;
@@ -1075,7 +1275,8 @@ qiyu_worker(ANativeWindow *window)
 					timing_frame_count = 0;
 				}
 				if (!submitted && now_ns - last_submit_failure_log_ns >= 1000000000) {
-					U_LOG_E("Qiyu did not accept composed frame %lld",
+					U_LOG_E("Qiyu did not accept %s frame %lld",
+					        packet.direct ? "direct" : "composed",
 					        static_cast<long long>(packet.frame_id));
 					last_submit_failure_log_ns = now_ns;
 				}
@@ -1088,6 +1289,8 @@ qiyu_worker(ANativeWindow *window)
 
 			bool log_first_submitted = false;
 			bool released_slot = false;
+			DirectImageUse released_direct_uses[2]{};
+			size_t released_direct_use_count = 0;
 			{
 				std::lock_guard<std::mutex> lock(g_runtime.mutex);
 				OutputSlot &slot = g_runtime.output_slots[packet.slot];
@@ -1098,7 +1301,13 @@ qiyu_worker(ANativeWindow *window)
 						log_first_submitted = true;
 					}
 					if (older_slot != kInvalidOutputSlot && older_slot != packet.slot) {
-						g_runtime.output_slots[older_slot].state = OutputSlotState::Free;
+						OutputSlot &retired_slot = g_runtime.output_slots[older_slot];
+						retired_slot.state = OutputSlotState::Free;
+						// Qiyu exposes no completion fence; retain source images for two later
+						// accepted frames.
+						released_direct_uses[released_direct_use_count++] =
+						    retired_slot.direct_use;
+						retired_slot.direct_use = {};
 						released_slot = true;
 					}
 					older_slot = previous_slot;
@@ -1106,15 +1315,20 @@ qiyu_worker(ANativeWindow *window)
 					g_runtime.previous_in_flight_slot = packet.slot;
 				} else {
 					slot.state = OutputSlotState::Free;
+					released_direct_uses[released_direct_use_count++] = slot.direct_use;
+					slot.direct_use = {};
 					released_slot = true;
 				}
+			}
+			for (size_t i = 0; i < released_direct_use_count; ++i) {
+				release_direct_image_use(released_direct_uses[i]);
 			}
 			if (released_slot) {
 				g_runtime.condition.notify_all();
 			}
 			if (log_first_submitted) {
-				U_LOG_I("Qiyu accepted the first composed frame (frame id %lld)",
-				        static_cast<long long>(packet.frame_id));
+				U_LOG_I("Qiyu accepted the first %s frame (frame id %lld)",
+				        packet.direct ? "direct" : "composed", static_cast<long long>(packet.frame_id));
 			}
 		}
 
@@ -1428,7 +1642,8 @@ driver_prepare_output_slot(int32_t slot_index, VkCommandBuffer cmd)
 }
 
 bool
-driver_submit_output_slot(int32_t slot_index, int64_t frame_id)
+driver_submit_output_packet(
+    int32_t slot_index, int64_t frame_id, bool direct, AHardwareBuffer *direct_buffer, bool srgb, bool flip_y)
 {
 	if (slot_index < 0 || static_cast<size_t>(slot_index) >= kOutputSlotCount) {
 		return false;
@@ -1436,16 +1651,23 @@ driver_submit_output_slot(int32_t slot_index, int64_t frame_id)
 
 	struct vk_bundle *vk = nullptr;
 	bool use_native_fence = false;
+	bool slot_valid = false;
 	{
 		std::lock_guard<std::mutex> lock(g_runtime.mutex);
 		OutputSlot &slot = g_runtime.output_slots[slot_index];
-		if (slot.state != OutputSlotState::Reserved || slot.generation != g_runtime.output_generation ||
-		    g_runtime.output_vk == nullptr) {
-			return false;
+		slot_valid = slot.state == OutputSlotState::Reserved &&
+		             slot.generation == g_runtime.output_generation && g_runtime.output_vk != nullptr;
+		if (slot_valid) {
+			vk = g_runtime.output_vk;
+			use_native_fence = g_runtime.native_fence_sync_available;
+			if (!direct) {
+				slot.ever_used = true;
+			}
 		}
-		vk = g_runtime.output_vk;
-		use_native_fence = g_runtime.native_fence_sync_available;
-		slot.ever_used = true;
+	}
+	if (!slot_valid) {
+		driver_cancel_output_slot(slot_index);
+		return false;
 	}
 
 	const VkExportFenceCreateInfo external_info = {
@@ -1522,6 +1744,10 @@ driver_submit_output_slot(int32_t slot_index, int64_t frame_id)
 				packet.frame_id = frame_id;
 				packet.fence_fd = fence_fd;
 				packet.vk_fence = queued_vk_fence;
+				packet.direct = direct;
+				packet.direct_buffer = direct_buffer;
+				packet.srgb = srgb;
+				packet.flip_y = flip_y;
 				packet.snapshot = *snapshot;
 				g_runtime.output_queue.push_back(packet);
 				if (!g_runtime.first_output_packet_queued) {
@@ -1561,6 +1787,135 @@ driver_submit_output_slot(int32_t slot_index, int64_t frame_id)
 	return true;
 }
 
+bool
+driver_submit_output_slot(int32_t slot_index, int64_t frame_id)
+{
+	return driver_submit_output_packet(slot_index, frame_id, false, nullptr, false, false);
+}
+
+bool
+driver_submit_direct_projection(
+    xrt_swapchain *swapchain,
+    uint32_t image_index,
+    int64_t frame_id,
+    VkFormat format,
+    const xrt_fov fovs[2],
+    bool flip_y)
+{
+	auto reject = [](const char *reason) {
+		static const char *last_reason = nullptr;
+		if (reason != last_reason) {
+			U_LOG_W("Qiyu direct projection rejected: %s", reason);
+			last_reason = reason;
+		}
+		return false;
+	};
+	if (swapchain == nullptr || fovs == nullptr || image_index >= swapchain->image_count ||
+	    (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB)) {
+		return reject("invalid swapchain, image index, or format");
+	}
+	const bool srgb = format == VK_FORMAT_R8G8B8A8_SRGB;
+	bool egl_srgb_image_available = false;
+
+	qiyu_DeviceInfo device_info{};
+	{
+		std::lock_guard<std::mutex> lock(g_runtime.mutex);
+		egl_srgb_image_available = g_runtime.egl_srgb_image_available;
+		if (!g_runtime.output_initialized || g_runtime.image_target_texture_storage == nullptr ||
+		    (srgb && !egl_srgb_image_available)) {
+			return reject("output is unavailable or requested color space is unsupported");
+		}
+		device_info = g_runtime.device_info;
+	}
+	static bool logged_direct_path_colorspace = false;
+	if (!logged_direct_path_colorspace) {
+		U_LOG_W("DIRECT_PATH_COLORSPACE: VkFormat=%d srgb=%d egl_srgb_available=%d",
+		        static_cast<int>(format), srgb, egl_srgb_image_available);
+		logged_direct_path_colorspace = true;
+	}
+
+	const qiyu_ViewFrustum *frusta[] = {&device_info.frustumLeftEye, &device_info.frustumRightEye};
+	constexpr float fov_tolerance = 0.001f;
+	for (uint32_t eye = 0; eye < 2; ++eye) {
+		const qiyu_ViewFrustum &frustum = *frusta[eye];
+		if (!std::isfinite(frustum.near) || frustum.near <= 0.0f || !std::isfinite(frustum.left) ||
+		    !std::isfinite(frustum.right) || !std::isfinite(frustum.top) || !std::isfinite(frustum.bottom)) {
+			return reject("device frustum is invalid");
+		}
+		const float expected[] = {std::atan2(frustum.left, frustum.near),
+		                          std::atan2(frustum.right, frustum.near),
+		                          std::atan2(frustum.top, frustum.near),
+		                          std::atan2(frustum.bottom, frustum.near)};
+		const float actual[] = {
+		    fovs[eye].angle_left, fovs[eye].angle_right, fovs[eye].angle_up, fovs[eye].angle_down};
+		for (uint32_t angle = 0; angle < 4; ++angle) {
+			if (!std::isfinite(actual[angle]) || std::fabs(actual[angle] - expected[angle]) > fov_tolerance) {
+				static bool logged_fov_mismatch = false;
+				if (!logged_fov_mismatch) {
+					U_LOG_W("Qiyu direct projection FOV mismatch: eye=%u angle=%u app=%.5f device=%.5f",
+					        eye, angle, actual[angle], expected[angle]);
+					logged_fov_mismatch = true;
+				}
+				return reject("projection FOV does not match device frustum");
+			}
+		}
+	}
+
+	auto *native_swapchain = reinterpret_cast<xrt_swapchain_native *>(swapchain);
+	AHardwareBuffer *buffer = native_swapchain->images[image_index].handle;
+	static bool logged_direct_path_ahb = false;
+	if (!logged_direct_path_ahb) {
+		U_LOG_W("DIRECT_PATH_AHB: image_index=%u handle=%p", image_index, static_cast<void *>(buffer));
+		logged_direct_path_ahb = true;
+	}
+	if (buffer == nullptr) {
+		return reject("swapchain image has no AHardwareBuffer");
+	}
+	AHardwareBuffer_Desc desc{};
+	AHardwareBuffer_describe(buffer, &desc);
+	if (desc.layers != 2 || desc.format != AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM ||
+	    (desc.usage & AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE) == 0 ||
+	    (desc.usage & AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT) != 0) {
+		return reject("swapchain AHardwareBuffer format, layers, or usage is unsupported");
+	}
+
+	const int32_t slot_index = driver_acquire_output_slot();
+	if (slot_index < 0) {
+		return reject("no Qiyu output slot is available");
+	}
+
+	DirectImageUse direct_use{};
+	xrt_swapchain_reference(&direct_use.swapchain, swapchain);
+	direct_use.image_index = image_index;
+	if (xrt_swapchain_inc_image_use(swapchain, image_index) != XRT_SUCCESS) {
+		xrt_swapchain_reference(&direct_use.swapchain, nullptr);
+		driver_cancel_output_slot(slot_index);
+		return reject("could not retain swapchain image");
+	}
+
+	bool retained = false;
+	{
+		std::lock_guard<std::mutex> lock(g_runtime.mutex);
+		OutputSlot &slot = g_runtime.output_slots[slot_index];
+		if (slot.state == OutputSlotState::Reserved && slot.generation == g_runtime.output_generation &&
+		    slot.direct_use.swapchain == nullptr && !g_runtime.stop_requested) {
+			slot.direct_use = direct_use;
+			direct_use = {};
+			retained = true;
+		}
+	}
+	if (!retained) {
+		release_direct_image_use(direct_use);
+		driver_cancel_output_slot(slot_index);
+		return reject("could not retain swapchain image in the Qiyu output slot");
+	}
+
+	if (!driver_submit_output_packet(slot_index, frame_id, true, buffer, srgb, flip_y)) {
+		return reject("could not queue direct frame for Qiyu");
+	}
+	return true;
+}
+
 void
 driver_cancel_output_slot(int32_t slot_index)
 {
@@ -1568,13 +1923,18 @@ driver_cancel_output_slot(int32_t slot_index)
 		return;
 	}
 	bool released_slot = false;
+	DirectImageUse direct_use{};
 	{
 		std::lock_guard<std::mutex> lock(g_runtime.mutex);
-		if (g_runtime.output_slots[slot_index].state == OutputSlotState::Reserved) {
-			g_runtime.output_slots[slot_index].state = OutputSlotState::Free;
+		OutputSlot &slot = g_runtime.output_slots[slot_index];
+		if (slot.state == OutputSlotState::Reserved) {
+			slot.state = OutputSlotState::Free;
+			direct_use = slot.direct_use;
+			slot.direct_use = {};
 			released_slot = true;
 		}
 	}
+	release_direct_image_use(direct_use);
 	if (released_slot) {
 		g_runtime.condition.notify_all();
 	}
@@ -1619,11 +1979,12 @@ driver_stop_vr_locked(bool clear_surface_pause)
 			const OutputWorkerStage fence_stage = g_runtime.fence_worker_stage;
 			const int64_t fence_frame_id = g_runtime.fence_worker_frame_id;
 			lock.unlock();
-			U_LOG_W("Qiyu worker shutdown still waiting after %lld ms: submit_stage=%d frame=%lld "
-			        "fence_stage=%d frame=%lld",
-			        static_cast<long long>(elapsed_ms), static_cast<int>(submit_stage),
-			        static_cast<long long>(submit_frame_id), static_cast<int>(fence_stage),
-			        static_cast<long long>(fence_frame_id));
+			U_LOG_W(
+			    "Qiyu worker shutdown still waiting after %lld ms: submit_stage=%d frame=%lld "
+			    "fence_stage=%d frame=%lld",
+			    static_cast<long long>(elapsed_ms), static_cast<int>(submit_stage),
+			    static_cast<long long>(submit_frame_id), static_cast<int>(fence_stage),
+			    static_cast<long long>(fence_frame_id));
 			lock.lock();
 		}
 	}
@@ -1635,35 +1996,44 @@ driver_stop_vr_locked(bool clear_surface_pause)
 		g_runtime.fence_thread.join();
 	}
 
-	std::lock_guard<std::mutex> lock(g_runtime.mutex);
-	g_runtime.start_complete = false;
-	g_runtime.start_succeeded = false;
-	g_runtime.output_initialized = false;
-	g_runtime.native_fence_sync_available = false;
-	g_runtime.output_init_requested = false;
-	g_runtime.output_init_complete = false;
-	g_runtime.output_init_succeeded = false;
-	for (OutputPacket &packet : g_runtime.output_queue) {
-		if (packet.fence_fd >= 0) {
-			close(packet.fence_fd);
+	std::array<DirectImageUse, kOutputSlotCount> direct_uses{};
+	{
+		std::lock_guard<std::mutex> lock(g_runtime.mutex);
+		g_runtime.start_complete = false;
+		g_runtime.start_succeeded = false;
+		g_runtime.output_initialized = false;
+		g_runtime.native_fence_sync_available = false;
+		g_runtime.output_init_requested = false;
+		g_runtime.output_init_complete = false;
+		g_runtime.output_init_succeeded = false;
+		for (OutputPacket &packet : g_runtime.output_queue) {
+			if (packet.fence_fd >= 0) {
+				close(packet.fence_fd);
+			}
+		}
+		for (OutputPacket &packet : g_runtime.ready_output_queue) {
+			if (packet.fence_fd >= 0) {
+				close(packet.fence_fd);
+			}
+		}
+		g_runtime.output_queue.clear();
+		g_runtime.ready_output_queue.clear();
+		g_runtime.output_worker_stage = OutputWorkerStage::Idle;
+		g_runtime.output_worker_frame_id = -1;
+		g_runtime.fence_worker_stage = OutputWorkerStage::Idle;
+		g_runtime.fence_worker_frame_id = -1;
+		g_runtime.previous_in_flight_slot = kInvalidOutputSlot;
+		for (size_t i = 0; i < g_runtime.output_slots.size(); ++i) {
+			OutputSlot &slot = g_runtime.output_slots[i];
+			direct_uses[i] = slot.direct_use;
+			slot.direct_use = {};
+			if (slot.state != OutputSlotState::Reserved) {
+				slot.state = OutputSlotState::Free;
+			}
 		}
 	}
-	for (OutputPacket &packet : g_runtime.ready_output_queue) {
-		if (packet.fence_fd >= 0) {
-			close(packet.fence_fd);
-		}
-	}
-	g_runtime.output_queue.clear();
-	g_runtime.ready_output_queue.clear();
-	g_runtime.output_worker_stage = OutputWorkerStage::Idle;
-	g_runtime.output_worker_frame_id = -1;
-	g_runtime.fence_worker_stage = OutputWorkerStage::Idle;
-	g_runtime.fence_worker_frame_id = -1;
-	g_runtime.previous_in_flight_slot = kInvalidOutputSlot;
-	for (OutputSlot &slot : g_runtime.output_slots) {
-		if (slot.state != OutputSlotState::Reserved) {
-			slot.state = OutputSlotState::Free;
-		}
+	for (DirectImageUse &use : direct_uses) {
+		release_direct_image_use(use);
 	}
 }
 
@@ -2084,6 +2454,30 @@ extern "C" bool
 qiyu_driver_submit_output_slot(int32_t slot, int64_t frame_id)
 {
 	return driver_submit_output_slot(slot, frame_id);
+}
+
+extern "C" bool
+qiyu_driver_submit_direct_projection(
+    xrt_swapchain *swapchain,
+    uint32_t image_index,
+    int64_t frame_id,
+    VkFormat format,
+    const xrt_fov fovs[2],
+    bool flip_y)
+{
+	static bool logged_direct_path_driver_try = false;
+	if (!logged_direct_path_driver_try) {
+		U_LOG_W("DIRECT_PATH_DRIVER_TRY: swapchain=%p image_index=%u",
+		        static_cast<void *>(swapchain), image_index);
+		logged_direct_path_driver_try = true;
+	}
+	const bool result = driver_submit_direct_projection(swapchain, image_index, frame_id, format, fovs, flip_y);
+	static bool logged_direct_path_result = false;
+	if (!logged_direct_path_result) {
+		U_LOG_W("DIRECT_PATH_RESULT: ret=%d", result);
+		logged_direct_path_result = true;
+	}
+	return result;
 }
 
 extern "C" void

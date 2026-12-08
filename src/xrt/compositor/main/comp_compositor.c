@@ -343,6 +343,14 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 
 	COMP_SPEW(c, "LAYER_COMMIT at %8.3fms", ts_ms());
 
+#ifdef XRT_BUILD_DRIVER_QIYU
+	static bool logged_qiyu_layer_commit = false;
+	if (!logged_qiyu_layer_commit) {
+		U_LOG_W("Qiyu compositor layer commit: layers=%u", c->base.layer_accum.layer_count);
+		logged_qiyu_layer_commit = true;
+	}
+#endif
+
 	/*
 	 * We have a fast path for single projection layer that goes directly
 	 * to the distortion shader, so no need to use the layer renderer.

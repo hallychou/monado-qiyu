@@ -328,10 +328,12 @@ client_gl_eglimage_swapchain_create(struct xrt_compositor *xc,
 	}
 
 	/*
-	 * eglCreateImageKHR does not take ownership of the native images, so we
-	 * need to unref them here. This is true for both FDs and AHBs.
+	 * Keep AHardwareBuffer handles in the native swapchain for other consumers.
+	 * The native swapchain releases them when it is destroyed.
 	 */
+#if !defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER)
 	u_native_images_unref_all(native_images, image_count);
+#endif
 
 	*out_sc = &sc->base;
 

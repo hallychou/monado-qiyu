@@ -473,6 +473,59 @@ native_end_vr(JNIEnv *, jclass)
 }
 
 jboolean
+native_submit_direct_frame(
+    JNIEnv *env, jclass, jint texture, jfloatArray pose, jlongArray metadata, jfloat delta_time, jboolean flip_y)
+{
+	if (texture <= 0 || pose == nullptr || metadata == nullptr || env->GetArrayLength(pose) < 7 ||
+	    env->GetArrayLength(metadata) < 4 || g_api.submit_frame == nullptr || g_api.update == nullptr) {
+		return JNI_FALSE;
+	}
+
+	jfloat pose_values[7]{};
+	jlong metadata_values[4]{};
+	env->GetFloatArrayRegion(pose, 0, 7, pose_values);
+	env->GetLongArrayRegion(metadata, 0, 4, metadata_values);
+	if (env->ExceptionCheck()) {
+		return JNI_FALSE;
+	}
+
+	qiyu_FrameParam frame{};
+	frame.minVsyncs = 1;
+	frame.headPoseState.pose.position = {pose_values[0], pose_values[1], pose_values[2]};
+	frame.headPoseState.pose.rotation = {pose_values[3], pose_values[4], pose_values[5], pose_values[6]};
+	frame.headPoseState.poseStatus = static_cast<int32_t>(metadata_values[0]);
+	frame.headPoseState.poseTimeStampNs = static_cast<uint64_t>(metadata_values[1]);
+	frame.headPoseState.poseFetchTimeNs = static_cast<uint64_t>(metadata_values[2]);
+	frame.headPoseState.expectedDisplayTimeNs = static_cast<uint64_t>(metadata_values[3]);
+
+	const float lower_left_positions[] = {-1.0f, -1.0f, 0.0f, 1.0f};
+	const float lower_right_positions[] = {1.0f, -1.0f, 0.0f, 1.0f};
+	const float upper_left_positions[] = {-1.0f, 1.0f, 0.0f, 1.0f};
+	const float upper_right_positions[] = {1.0f, 1.0f, 0.0f, 1.0f};
+	const float lower_uvs[] = {0.0f, flip_y == JNI_TRUE ? 1.0f : 0.0f, 1.0f, flip_y == JNI_TRUE ? 1.0f : 0.0f};
+	const float upper_uvs[] = {0.0f, flip_y == JNI_TRUE ? 0.0f : 1.0f, 1.0f, flip_y == JNI_TRUE ? 0.0f : 1.0f};
+	const float identity[] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+	                          0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+	const qiyu_RenderLayer_EyeMask eyes[] = {RL_EyeMask_Left, RL_EyeMask_Right};
+	for (int i = 0; i < 2; ++i) {
+		qiyu_RenderLayer &layer = frame.renderLayers[i];
+		layer.imageHandle = texture;
+		layer.imageType = TT_TextureArray;
+		layer.eyeMask = eyes[i];
+		memcpy(layer.imageCoords.LowerLeftPos, lower_left_positions, sizeof(lower_left_positions));
+		memcpy(layer.imageCoords.LowerRightPos, lower_right_positions, sizeof(lower_right_positions));
+		memcpy(layer.imageCoords.UpperLeftPos, upper_left_positions, sizeof(upper_left_positions));
+		memcpy(layer.imageCoords.UpperRightPos, upper_right_positions, sizeof(upper_right_positions));
+		memcpy(layer.imageCoords.LowerUVs, lower_uvs, sizeof(lower_uvs));
+		memcpy(layer.imageCoords.UpperUVs, upper_uvs, sizeof(upper_uvs));
+		memcpy(layer.imageCoords.TransformMatrix, identity, sizeof(identity));
+	}
+
+	g_api.update(delta_time);
+	return g_api.submit_frame(frame) ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean
 native_release_if_pending(JNIEnv *env, jclass bootstrap)
 {
 	std::lock_guard<std::mutex> lock(g_sdk_mutex);
@@ -648,6 +701,8 @@ JNI_OnLoad(JavaVM *vm, void *)
 	     reinterpret_cast<void *>(native_start_vr)},
 	    {const_cast<char *>("nativeSubmitFrame"), const_cast<char *>("(II[F[JF)Z"),
 	     reinterpret_cast<void *>(native_submit_frame)},
+	    {const_cast<char *>("nativeSubmitDirectFrame"), const_cast<char *>("(I[F[JFZ)Z"),
+	     reinterpret_cast<void *>(native_submit_direct_frame)},
 	    {const_cast<char *>("nativeEndVR"), const_cast<char *>("()Z"), reinterpret_cast<void *>(native_end_vr)},
 	    {const_cast<char *>("nativeRelease"), const_cast<char *>("()Z"), reinterpret_cast<void *>(native_release)},
 	    {const_cast<char *>("nativeReleaseIfPending"), const_cast<char *>("()Z"),
