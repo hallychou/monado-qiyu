@@ -131,6 +131,7 @@ struct Runtime
 	JavaVM *vm = nullptr;
 	jclass java_class = nullptr;
 	jmethodID get_device_info_method = nullptr;
+	jmethodID predict_display_time_method = nullptr;
 	jmethodID predict_head_pose_method = nullptr;
 	jmethodID get_controller_data_method = nullptr;
 	jmethodID start_controller_vibration_method = nullptr;
@@ -323,6 +324,7 @@ cache_bridge_methods(JNIEnv *env)
 	};
 	Method methods[] = {
 	    {"nativeGetDeviceInfo", "([I[F)Z", &g_runtime.get_device_info_method},
+	    {"nativePredictDisplayTime", "()F", &g_runtime.predict_display_time_method},
 	    {"nativePredictHeadPose", "(F[F[J)Z", &g_runtime.predict_head_pose_method},
 	    {"nativeGetControllerData", "([F[I)Z", &g_runtime.get_controller_data_method},
 	    {"startControllerVibrationOnUiThread", "(IFF)Z", &g_runtime.start_controller_vibration_method},
@@ -385,6 +387,17 @@ get_device_info(JNIEnv *env, qiyu_DeviceInfo *out_info)
 	env->DeleteLocalRef(dimensions);
 	env->DeleteLocalRef(frusta);
 	return success;
+}
+
+bool
+predict_display_time(JNIEnv *env, float *out_display_time_ms)
+{
+	if (env == nullptr || out_display_time_ms == nullptr) {
+		return false;
+	}
+
+	*out_display_time_ms = env->CallStaticFloatMethod(g_runtime.java_class, g_runtime.predict_display_time_method);
+	return check_jni_result(env, "nativePredictDisplayTime");
 }
 
 bool
@@ -2618,39 +2631,57 @@ qiyu_driver_capture_frame(int64_t frame_id,
 		return fallback("invalid Monado frame timing");
 	}
 
-	const int64_t monado_display_time_ns = *inout_predicted_display_time_ns;
-	if (monado_display_time_ns <= 0) {
+	const int64_t target_display_time_ns = *inout_predicted_display_time_ns;
+	if (target_display_time_ns <= 0) {
 		return fallback("invalid Monado display target");
 	}
 
-	// Use Monado's frame target: the Qiyu display predictor is about one second
-	// ahead on this device and would otherwise select a stale fallback pose.
+	// Use the adjusted frame target supplied by the compositor for pose prediction.
 	const uint64_t prediction_reference_ns = os_monotonic_get_ns();
-	const uint64_t monado_target_ns = static_cast<uint64_t>(monado_display_time_ns);
+	const uint64_t target_ns = static_cast<uint64_t>(target_display_time_ns);
 	const uint64_t prediction_offset_ns =
-	    monado_target_ns > prediction_reference_ns ? monado_target_ns - prediction_reference_ns : 0;
+	    target_ns > prediction_reference_ns ? target_ns - prediction_reference_ns : 0;
 	if (prediction_offset_ns > 1000000000) {
 		return fallback("Monado prediction horizon exceeds one second");
 	}
 	const float prediction_ms = static_cast<float>(prediction_offset_ns) / 1000000.0f;
+	const int64_t present_to_display_offset_ns = target_display_time_ns - desired_present_time_ns;
+	static uint64_t last_display_prediction_log_ns = 0;
+	if (prediction_reference_ns - last_display_prediction_log_ns >= 250000000) {
+		float qiyu_display_time_ms = 0.0f;
+		if (predict_display_time(env, &qiyu_display_time_ms)) {
+			const double monotonic_time_ms = static_cast<double>(prediction_reference_ns) / 1000000.0;
+			const double target_ms = static_cast<double>(target_ns) / 1000000.0;
+			const double qiyu_minus_monotonic_ms = static_cast<double>(qiyu_display_time_ms) - monotonic_time_ms;
+			const double qiyu_minus_target_lead_ms = static_cast<double>(qiyu_display_time_ms) - prediction_ms;
+			U_LOG_W("Qiyu display-time diagnostic raw_ms=%.3f monotonic_ms=%.3f target_ms=%.3f "
+			        "target_lead_ms=%.3f raw_minus_monotonic_ms=%.3f raw_minus_target_lead_ms=%.3f",
+			        qiyu_display_time_ms, monotonic_time_ms, target_ms, prediction_ms, qiyu_minus_monotonic_ms,
+			        qiyu_minus_target_lead_ms);
+		} else {
+			U_LOG_W("Qiyu display-time diagnostic call failed; keeping Monado frame target");
+		}
+		last_display_prediction_log_ns = prediction_reference_ns;
+	}
+
 	qiyu_HeadPoseState head_pose{};
 	if (!predict_head_pose(env, prediction_ms, &head_pose)) {
 		return fallback("Qiyu head-pose prediction failed");
 	}
 
-	const int64_t present_to_display_offset_ns = monado_display_time_ns - desired_present_time_ns;
 	FrameSnapshot &snapshot = g_runtime.snapshots[g_runtime.snapshot_index++ % kSnapshotCount];
 	snapshot.frame_id = frame_id;
-	snapshot.display_time_ns = monado_display_time_ns;
+	snapshot.display_time_ns = target_display_time_ns;
 	snapshot.prediction_ms = prediction_ms;
 	snapshot.head_pose = head_pose;
 
 	static uint64_t last_pose_sample_log_ns = 0;
 	if (prediction_reference_ns - last_pose_sample_log_ns >= 250000000) {
 		const qiyu_Quaternion &q = head_pose.pose.rotation;
-		U_LOG_W("Qiyu pose sample frame=%lld predict_ms=%.2f target_ns=%lld pose_ns=%llu fetch_ns=%llu "
-		        "expected_ns=%llu status=0x%x q=(%.5f,%.5f,%.5f,%.5f)",
-		        static_cast<long long>(frame_id), prediction_ms, static_cast<long long>(monado_display_time_ns),
+		U_LOG_W("Qiyu pose sample frame=%lld predict_ms=%.2f target_ns=%lld present_offset_ms=%.2f "
+		        "pose_ns=%llu fetch_ns=%llu expected_ns=%llu status=0x%x q=(%.5f,%.5f,%.5f,%.5f)",
+		        static_cast<long long>(frame_id), prediction_ms, static_cast<long long>(target_display_time_ns),
+		        static_cast<double>(present_to_display_offset_ns) / 1000000.0,
 		        static_cast<unsigned long long>(head_pose.poseTimeStampNs),
 		        static_cast<unsigned long long>(head_pose.poseFetchTimeNs),
 		        static_cast<unsigned long long>(head_pose.expectedDisplayTimeNs), head_pose.poseStatus, q.x, q.y, q.z,

@@ -239,13 +239,24 @@ compositor_predict_frame(struct xrt_compositor *xc,
 	    &predicted_display_time_ns); //
 
 #ifdef XRT_BUILD_DRIVER_QIYU
+	int64_t qiyu_pipeline_offset_ns = 0;
+#if !defined(XRT_BUILD_QIYU_DIRECT_SUBMIT)
+	qiyu_pipeline_offset_ns = 12LL * 1000LL * 1000LL;
+	if (predicted_display_time_ns > INT64_MAX - qiyu_pipeline_offset_ns) {
+		COMP_ERROR(c, "Qiyu predicted display time overflows after pipeline offset");
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+	predicted_display_time_ns += qiyu_pipeline_offset_ns;
+#endif
+
 	int64_t qiyu_present_to_display_offset_ns = 0;
 	if (!qiyu_driver_capture_frame(frame_id, desired_present_time_ns, c->frame_interval_ns,
 	                               &predicted_display_time_ns, &qiyu_present_to_display_offset_ns)) {
 		COMP_ERROR(c, "Qiyu failed to capture the predicted frame pose");
 		return XRT_ERROR_POSE_NOT_ACTIVE;
 	}
-	comp_target_update_present_offset(c->target, frame_id, qiyu_present_to_display_offset_ns);
+	comp_target_update_present_offset(c->target, frame_id,
+	                                  qiyu_present_to_display_offset_ns - qiyu_pipeline_offset_ns);
 #endif
 
 	c->frame.waited.id = frame_id;
