@@ -1832,6 +1832,9 @@ struct oxr_foveation_profile_fb
 {
 	struct oxr_handle_base handle;
 	struct oxr_session *sess;
+	XrFoveationLevelFB level;
+	XrFoveationDynamicFB dynamic;
+	float vertical_offset;
 };
 
 static inline XrFoveationProfileFB

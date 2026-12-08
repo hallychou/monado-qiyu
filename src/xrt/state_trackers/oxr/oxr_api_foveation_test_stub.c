@@ -9,16 +9,67 @@
 #include "oxr_logger.h"
 #include "oxr_api_funcs.h"
 #include "oxr_api_verify.h"
+#include "oxr_chain.h"
 #include "oxr_handle_base.h"
 #include "common/oxr_handle_cast.h"
+#include "android/android_globals.h"
+#include "android/android_load_class.h"
 
 #ifdef OXR_HAVE_FB_swapchain_update_state_opengl_es
 #include <GLES3/gl3.h>
 #endif
 
+#include <math.h>
 #include <stdlib.h>
 
 #ifdef OXR_HAVE_FB_foveation
+
+static XrResult
+apply_session_foveation(struct oxr_logger *log,
+                        struct oxr_session *sess,
+                        struct oxr_swapchain *updated_swapchain,
+                        XrFoveationProfileFB updated_profile,
+                        XrFoveationProfileFB excluded_profile)
+{
+	bool has_level = false;
+	XrFoveationLevelFB level = XR_FOVEATION_LEVEL_NONE_FB;
+
+	for (uint32_t i = 0; i < sess->handle.children.count; ++i) {
+		struct oxr_handle_base *child = sess->handle.children.handles[i];
+		if (child->debug != OXR_XR_DEBUG_SWAPCHAIN) {
+			continue;
+		}
+
+		struct oxr_swapchain *swapchain = (struct oxr_swapchain *)child;
+		XrFoveationProfileFB profile_handle = swapchain == updated_swapchain
+		                                          ? updated_profile
+		                                          : swapchain->foveation_profile;
+		if (profile_handle == XR_NULL_HANDLE || profile_handle == excluded_profile) {
+			continue;
+		}
+
+		struct oxr_foveation_profile_fb *profile =
+		    XRT_CAST_OXR_HANDLE_TO_PTR(struct oxr_foveation_profile_fb *, profile_handle);
+		if (has_level && level != profile->level) {
+			return oxr_error(log, XR_ERROR_FEATURE_UNSUPPORTED,
+			                 "Qiyu SDK supports one foveation level per session");
+		}
+		level = profile->level;
+		has_level = true;
+	}
+
+	bool applied = false;
+	if (!android_call_runtime_activity_int_boolean_method(
+	        android_globals_get_vm(), android_globals_get_activity(),
+	        "org.freedesktop.monado.openxr_runtime.QiyuRuntimeBootstrap", "setQiyuFoveationLevel",
+	        android_globals_get_activity(), (int)level, &applied) ||
+	    !applied) {
+		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "Qiyu SDK failed to apply foveation level %d", level);
+	}
+
+	oxr_log(log, "Applied Qiyu SDK foveation level %d", level);
+	return XR_SUCCESS;
+}
 
 static XrResult
 foveation_profile_destroy(struct oxr_logger *log, struct oxr_handle_base *handle)
@@ -41,6 +92,35 @@ oxr_xrCreateFoveationProfileFB(XrSession session,
 	OXR_VERIFY_ARG_NOT_NULL(&log, profile_out);
 	OXR_VERIFY_EXTENSION(&log, sess->sys->inst, FB_foveation);
 
+	const XrFoveationLevelProfileCreateInfoFB *level_info = NULL;
+#ifdef OXR_HAVE_FB_foveation_configuration
+	level_info = OXR_GET_INPUT_FROM_CHAIN(createInfo->next, XR_TYPE_FOVEATION_LEVEL_PROFILE_CREATE_INFO_FB,
+	                                      XrFoveationLevelProfileCreateInfoFB);
+	if (level_info == NULL) {
+		return oxr_error(&log, XR_ERROR_VALIDATION_FAILURE,
+		                 "XrFoveationLevelProfileCreateInfoFB is required");
+	}
+	OXR_VERIFY_EXTENSION(&log, sess->sys->inst, FB_foveation_configuration);
+	if (level_info->level < XR_FOVEATION_LEVEL_NONE_FB || level_info->level > XR_FOVEATION_LEVEL_HIGH_FB) {
+		return oxr_error(&log, XR_ERROR_VALIDATION_FAILURE, "Invalid foveation level %d", level_info->level);
+	}
+	if (level_info->dynamic != XR_FOVEATION_DYNAMIC_DISABLED_FB &&
+	    level_info->dynamic != XR_FOVEATION_DYNAMIC_LEVEL_ENABLED_FB) {
+		return oxr_error(&log, XR_ERROR_VALIDATION_FAILURE, "Invalid foveation dynamic mode %d",
+		                 level_info->dynamic);
+	}
+	if (!isfinite(level_info->verticalOffset)) {
+		return oxr_error(&log, XR_ERROR_VALIDATION_FAILURE, "Foveation verticalOffset must be finite");
+	}
+	if (level_info->verticalOffset != 0.0f) {
+		return oxr_error(&log, XR_ERROR_FEATURE_UNSUPPORTED,
+		                 "Qiyu SDK foveation presets do not support verticalOffset");
+	}
+#else
+	return oxr_error(&log, XR_ERROR_FEATURE_UNSUPPORTED,
+	                 "Qiyu foveation requires XR_FB_foveation_configuration");
+#endif
+
 	struct oxr_foveation_profile_fb *profile = NULL;
 	XrResult ret = OXR_ALLOCATE_HANDLE(&log, profile, OXR_XR_DEBUG_FOVEATION_PROFILE,
 	                                  foveation_profile_destroy, &sess->handle);
@@ -49,8 +129,15 @@ oxr_xrCreateFoveationProfileFB(XrSession session,
 	}
 
 	profile->sess = sess;
+	profile->level = level_info->level;
+	profile->dynamic = level_info->dynamic;
+	profile->vertical_offset = level_info->verticalOffset;
 	*profile_out = oxr_foveation_profile_fb_to_openxr(profile);
-	oxr_log(&log, "Diagnostic foveation shim: created no-op profile");
+	oxr_log(&log, "Created Qiyu foveation profile: level=%d dynamic=%d",
+	        profile->level, profile->dynamic);
+	if (profile->dynamic == XR_FOVEATION_DYNAMIC_LEVEL_ENABLED_FB) {
+		oxr_log(&log, "Qiyu SDK applies the requested level as a fixed preset; dynamic adjustment is unavailable");
+	}
 	return XR_SUCCESS;
 }
 
@@ -62,13 +149,29 @@ oxr_xrDestroyFoveationProfileFB(XrFoveationProfileFB profile_handle)
 	OXR_VERIFY_FOVEATION_PROFILE_AND_INIT_LOG(&log, profile_handle, profile, "xrDestroyFoveationProfileFB");
 	OXR_VERIFY_SESSION_NOT_LOST(&log, profile->sess);
 
+	bool is_referenced = false;
 	for (uint32_t i = 0; i < profile->sess->handle.children.count; ++i) {
 		struct oxr_handle_base *child = profile->sess->handle.children.handles[i];
 		if (child->debug == OXR_XR_DEBUG_SWAPCHAIN) {
 			struct oxr_swapchain *swapchain = (struct oxr_swapchain *)child;
 			if (swapchain->foveation_profile == profile_handle) {
-				swapchain->foveation_profile = XR_NULL_HANDLE;
-				swapchain->foveation_flags = 0;
+				is_referenced = true;
+			}
+		}
+	}
+	if (is_referenced) {
+		XrResult ret = apply_session_foveation(&log, profile->sess, NULL, XR_NULL_HANDLE, profile_handle);
+		if (ret != XR_SUCCESS) {
+			return ret;
+		}
+		for (uint32_t i = 0; i < profile->sess->handle.children.count; ++i) {
+			struct oxr_handle_base *child = profile->sess->handle.children.handles[i];
+			if (child->debug == OXR_XR_DEBUG_SWAPCHAIN) {
+				struct oxr_swapchain *swapchain = (struct oxr_swapchain *)child;
+				if (swapchain->foveation_profile == profile_handle) {
+					swapchain->foveation_profile = XR_NULL_HANDLE;
+					swapchain->foveation_flags = 0;
+				}
 			}
 		}
 	}
@@ -98,9 +201,13 @@ oxr_xrUpdateSwapchainFB(XrSwapchain swapchain_handle, const XrSwapchainStateBase
 			}
 		}
 
+		XrResult ret =
+		    apply_session_foveation(&log, swapchain->sess, swapchain, foveation_state->profile, XR_NULL_HANDLE);
+		if (ret != XR_SUCCESS) {
+			return ret;
+		}
 		swapchain->foveation_flags = foveation_state->flags;
 		swapchain->foveation_profile = foveation_state->profile;
-		oxr_log(&log, "Diagnostic foveation shim: accepted profile update; rendering is unchanged");
 		return XR_SUCCESS;
 	}
 #ifdef OXR_HAVE_FB_swapchain_update_state_opengl_es

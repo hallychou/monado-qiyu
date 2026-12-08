@@ -476,14 +476,28 @@ create_context(
 	EGLContext our_context = EGL_NO_CONTEXT;
 	const char *last_error = "";
 	for (int i = 0; i != attrc; i++) {
+		bool attempt_no_error = false;
+		for (int attr_index = 0; attrs[i][attr_index] != EGL_NONE; attr_index += 2) {
+			if (attrs[i][attr_index] == EGL_CONTEXT_OPENGL_NO_ERROR_KHR &&
+			    attrs[i][attr_index + 1] == EGL_TRUE) {
+				attempt_no_error = true;
+				break;
+			}
+		}
+
 		our_context = eglCreateContext(display, config, app_context, attrs[i]);
 		if (our_context != EGL_NO_CONTEXT) {
+			EGL_INFO("Created shared %s context: no_error=%s (attempt=%d)", api_string,
+			         attempt_no_error ? "true" : "false", i);
 			EGL_DEBUG("eglCreateContext (%s): try %d, context created", api_string, i);
 			print_egl_attrs(attrs[i]);
 			break;
 		}
 
-		last_error = egl_error_str(eglGetError());
+		EGLint error = eglGetError();
+		last_error = egl_error_str(error);
+		EGL_WARN("EGL shared %s context attempt %d failed: err=0x%04x (%s) no_error=%s", api_string, i,
+		         (unsigned int)error, last_error, attempt_no_error ? "true" : "false");
 		EGL_DEBUG("eglCreateContext (%s): try %d, %s", api_string, i, last_error);
 		print_egl_attrs(attrs[i]);
 	}

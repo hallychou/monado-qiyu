@@ -31,6 +31,15 @@ android_call_runtime_activity_boolean_method(struct _JavaVM *vm,
                                              void *activity,
                                              bool *out_result);
 
+bool
+android_call_runtime_activity_int_boolean_method(struct _JavaVM *vm,
+                                                 void *application_context,
+                                                 const char *class_name,
+                                                 const char *method_name,
+                                                 void *activity,
+                                                 int argument,
+                                                 bool *out_result);
+
 #ifdef __cplusplus
 }
 #endif

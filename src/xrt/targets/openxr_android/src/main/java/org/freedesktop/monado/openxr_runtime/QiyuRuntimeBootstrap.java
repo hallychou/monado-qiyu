@@ -332,4 +332,17 @@ public final class QiyuRuntimeBootstrap {
     public static native boolean nativeActivityPaused(Activity activity);
     public static native boolean nativeActivityResumed(Activity activity);
     public static native boolean nativeActivityDestroyed(Activity activity);
+    public static boolean setQiyuFoveationLevel(Activity activity, int level) {
+        try {
+            Class<?> clientBootstrap = activity.getClassLoader().loadClass(QiyuRuntimeBootstrap.class.getName());
+            Method setFoveationLevel = clientBootstrap.getMethod("nativeSetFoveationLevel", int.class);
+            return (Boolean) setFoveationLevel.invoke(null, level);
+        } catch (ReflectiveOperationException e) {
+            Throwable cause = e instanceof InvocationTargetException
+                    ? ((InvocationTargetException) e).getCause()
+                    : e;
+            throw new IllegalStateException("Could not apply Qiyu foveation through the client ClassLoader", cause);
+        }
+    }
+    public static native boolean nativeSetFoveationLevel(int level);
 }

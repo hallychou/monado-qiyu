@@ -13,11 +13,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <inttypes.h>
 #if defined(__ANDROID__)
 #include <dlfcn.h>
 #endif
 
 #include "math/m_space.h"
+#include "os/os_time.h"
 #include "xrt/xrt_compiler.h"
 
 #include "util/u_debug.h"
@@ -37,6 +39,11 @@
 static atomic_uint g_wait_frame_trace_count;
 static atomic_uint g_begin_frame_trace_count;
 static atomic_uint g_end_frame_trace_count;
+static atomic_uint_fast64_t g_end_frame_stats_window_start_ns;
+static atomic_uint g_end_frame_stats_count;
+static atomic_uint g_end_frame_stats_layer_count;
+static atomic_int g_end_frame_stats_layer_type;
+static atomic_int g_end_frame_stats_result;
 
 
 XRAPI_ATTR XrResult XRAPI_CALL
@@ -178,7 +185,14 @@ oxr_xrWaitFrame(XrSession session, const XrFrameWaitInfo *frameWaitInfo, XrFrame
 		oxr_log(&log, "Frame trace: xrWaitFrame entered");
 	}
 
+	uint_fast64_t wait_frame_entry_ns = os_monotonic_get_ns();
 	XrResult res = oxr_session_frame_wait(&log, sess, frameState);
+	uint_fast64_t wait_frame_return_ns = os_monotonic_get_ns();
+	oxr_log(&log,
+	        "Frame timing: api=xrWaitFrame entry_ns=%" PRIuFAST64 " return_ns=%" PRIuFAST64
+	        " duration_ms=%.3f result=%d",
+	        wait_frame_entry_ns, wait_frame_return_ns,
+	        (double)(wait_frame_return_ns - wait_frame_entry_ns) / 1000000.0, res);
 	if (wait_frame_trace_index < 8) {
 		oxr_log(&log, "Frame trace: xrWaitFrame returned %d (shouldRender=%u)", res,
 		        res == XR_SUCCESS ? frameState->shouldRender : XR_FALSE);
@@ -234,6 +248,8 @@ oxr_xrEndFrame(XrSession session, const XrFrameEndInfo *frameEndInfo)
 	OXR_VERIFY_SESSION_RUNNING(&log, sess);
 	OXR_VERIFY_ARG_TYPE_AND_NOT_NULL(&log, frameEndInfo, XR_TYPE_FRAME_END_INFO);
 
+	uint_fast64_t end_frame_api_entry_ns = os_monotonic_get_ns();
+
 	// Get from compositor.
 	struct xrt_system_compositor_info *info = sess->sys->xsysc ? &sess->sys->xsysc->info : NULL;
 
@@ -263,10 +279,55 @@ oxr_xrEndFrame(XrSession session, const XrFrameEndInfo *frameEndInfo)
 		oxr_log(&log, "Frame trace: xrEndFrame called with layerCount=%u", frameEndInfo->layerCount);
 	}
 
+	uint_fast64_t end_frame_call_entry_ns = os_monotonic_get_ns();
 	XrResult res = oxr_session_frame_end(&log, sess, frameEndInfo);
+	uint_fast64_t end_frame_call_return_ns = os_monotonic_get_ns();
 	if (end_frame_trace_index < 8) {
 		oxr_log(&log, "Frame trace: xrEndFrame returned %d", res);
 	}
+
+	uint_fast64_t now_ns = os_monotonic_get_ns();
+	uint_fast64_t window_start_ns =
+	    atomic_load_explicit(&g_end_frame_stats_window_start_ns, memory_order_relaxed);
+	if (window_start_ns == 0) {
+		uint_fast64_t expected = 0;
+		atomic_compare_exchange_strong_explicit(&g_end_frame_stats_window_start_ns, &expected, now_ns,
+		                                        memory_order_relaxed, memory_order_relaxed);
+		window_start_ns = atomic_load_explicit(&g_end_frame_stats_window_start_ns, memory_order_relaxed);
+	}
+	atomic_fetch_add_explicit(&g_end_frame_stats_count, 1, memory_order_relaxed);
+	atomic_store_explicit(&g_end_frame_stats_layer_count, frameEndInfo->layerCount, memory_order_relaxed);
+	atomic_store_explicit(&g_end_frame_stats_result, res, memory_order_relaxed);
+	XrStructureType layer_type = XR_TYPE_UNKNOWN;
+	if (res == XR_SUCCESS && frameEndInfo->layerCount > 0 && frameEndInfo->layers != NULL) {
+		layer_type = frameEndInfo->layers[0]->type;
+	}
+	atomic_store_explicit(&g_end_frame_stats_layer_type, layer_type, memory_order_relaxed);
+
+	if (now_ns - window_start_ns >= 1000000000) {
+		uint_fast64_t expected = window_start_ns;
+		if (atomic_compare_exchange_strong_explicit(&g_end_frame_stats_window_start_ns, &expected, now_ns,
+		                                            memory_order_relaxed, memory_order_relaxed)) {
+			unsigned int frame_count = atomic_exchange_explicit(&g_end_frame_stats_count, 0, memory_order_relaxed);
+			uint32_t layer_count = atomic_load_explicit(&g_end_frame_stats_layer_count, memory_order_relaxed);
+			int last_layer_type = atomic_load_explicit(&g_end_frame_stats_layer_type, memory_order_relaxed);
+			int last_result = atomic_load_explicit(&g_end_frame_stats_result, memory_order_relaxed);
+			double elapsed_s = (double)(now_ns - window_start_ns) / 1000000000.0;
+			oxr_log(&log,
+			        "Frame stats: xrEndFrame fps=%.1f frames=%u layerCount=%u firstLayerType=%d lastResult=%d",
+			        (double)frame_count / elapsed_s, frame_count, layer_count, last_layer_type, last_result);
+		}
+	}
+
+	uint_fast64_t end_frame_api_return_ns = os_monotonic_get_ns();
+	oxr_log(&log,
+	        "Frame timing: api=xrEndFrame entry_ns=%" PRIuFAST64 " call_entry_ns=%" PRIuFAST64
+	        " call_return_ns=%" PRIuFAST64 " return_ns=%" PRIuFAST64
+	        " call_ms=%.3f total_ms=%.3f result=%d",
+	        end_frame_api_entry_ns, end_frame_call_entry_ns, end_frame_call_return_ns,
+	        end_frame_api_return_ns,
+	        (double)(end_frame_call_return_ns - end_frame_call_entry_ns) / 1000000.0,
+	        (double)(end_frame_api_return_ns - end_frame_api_entry_ns) / 1000000.0, res);
 
 	return res;
 }

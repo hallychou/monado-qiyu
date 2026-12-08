@@ -27,6 +27,7 @@ struct QiyuApi
 	decltype(&qiyu_StartVR) start_vr = nullptr;
 	decltype(&qiyu_EndVR) end_vr = nullptr;
 	decltype(&qiyu_GetDeviceInfo) get_device_info = nullptr;
+	decltype(&qiyu_SetFoveation) set_foveation = nullptr;
 	decltype(&qiyu_PredictDisplayTime) predict_display_time = nullptr;
 	decltype(&qiyu_PredictHeadPose) predict_head_pose = nullptr;
 	decltype(&qiyu_GetViewMatrix) get_view_matrix = nullptr;
@@ -72,7 +73,8 @@ load_qiyu_api()
 		                    dlerror());
 		return false;
 	}
-	return load_symbol(g_api.api_library, "qiyu_Init", &g_api.init) &&
+	const bool loaded =
+	       load_symbol(g_api.api_library, "qiyu_Init", &g_api.init) &&
 	       load_symbol(g_api.api_library, "qiyu_Release", &g_api.release) &&
 	       load_symbol(g_api.api_library, "qiyu_StartVR", &g_api.start_vr) &&
 	       load_symbol(g_api.api_library, "qiyu_EndVR", &g_api.end_vr) &&
@@ -85,6 +87,15 @@ load_qiyu_api()
 	       load_symbol(g_api.api_library, "qiyu_IsControllerInit", &g_api.is_controller_init) &&
 	       load_symbol(g_api.api_library, "qiyu_GetControllerData", &g_api.get_controller_data) &&
 	       load_symbol(g_api.api_library, "qiyu_StartControllerVibration", &g_api.start_controller_vibration);
+	if (loaded) {
+		g_api.set_foveation = reinterpret_cast<decltype(g_api.set_foveation)>(
+		    dlsym(g_api.api_library, "qiyu_SetFoveation"));
+		if (g_api.set_foveation == nullptr) {
+			__android_log_print(ANDROID_LOG_WARN, "QiyuBridge",
+			                    "Qiyu SDK foveation control is unavailable");
+		}
+	}
+	return loaded;
 }
 
 bool
@@ -554,6 +565,43 @@ native_release(JNIEnv *env, jclass clazz)
 	return JNI_TRUE;
 }
 
+jboolean
+native_set_foveation_level(JNIEnv *, jclass, jint level)
+{
+	qiyu_FoveationLevel qiyu_level;
+	switch (level) {
+	case 0: qiyu_level = FL_None; break;
+	case 1: qiyu_level = FL_Low; break;
+	case 2: qiyu_level = FL_Medium; break;
+	case 3: qiyu_level = FL_High; break;
+	default:
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge", "Invalid foveation level: %d", level);
+		return JNI_FALSE;
+	}
+
+	std::lock_guard<std::mutex> lock(g_sdk_mutex);
+	if (!g_sdk_initialized) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge",
+		                    "Cannot set foveation level %d: Qiyu SDK is not initialized", level);
+		return JNI_FALSE;
+	}
+	if (g_release_pending) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge",
+		                    "Cannot set foveation level %d: Qiyu SDK release is pending", level);
+		return JNI_FALSE;
+	}
+	if (g_api.set_foveation == nullptr) {
+		__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge",
+		                    "Cannot set foveation level %d: SDK symbol qiyu_SetFoveation is unavailable", level);
+		return JNI_FALSE;
+	}
+
+	const bool set = g_api.set_foveation(qiyu_level, nullptr);
+	__android_log_print(set ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "QiyuBridge",
+	                    "qiyu_SetFoveation level=%d result=%d", level, set);
+	return set ? JNI_TRUE : JNI_FALSE;
+}
+
 } // namespace
 
 extern "C" JNIEXPORT jint JNICALL
@@ -604,6 +652,8 @@ JNI_OnLoad(JavaVM *vm, void *)
 	    {const_cast<char *>("nativeRelease"), const_cast<char *>("()Z"), reinterpret_cast<void *>(native_release)},
 	    {const_cast<char *>("nativeReleaseIfPending"), const_cast<char *>("()Z"),
 	     reinterpret_cast<void *>(native_release_if_pending)},
+	    {const_cast<char *>("nativeSetFoveationLevel"), const_cast<char *>("(I)Z"),
+	     reinterpret_cast<void *>(native_set_foveation_level)},
 	    {const_cast<char *>("nativeActivityPaused"), const_cast<char *>("(Landroid/app/Activity;)Z"),
 	     reinterpret_cast<void *>(native_activity_paused)},
 	    {const_cast<char *>("nativeActivityResumed"), const_cast<char *>("(Landroid/app/Activity;)Z"),

@@ -180,8 +180,27 @@ oxr_xrEnumerateViewConfigurationViews(XrInstance instance,
 		OXR_VERIFY_ARG_ARRAY_ELEMENT_TYPE(&log, views, i, XR_TYPE_VIEW_CONFIGURATION_VIEW);
 	}
 
-	return oxr_system_enumerate_view_conf_views(&log, sys, viewConfigurationType, viewCapacityInput,
-	                                            viewCountOutput, views);
+	XrResult res = oxr_system_enumerate_view_conf_views(&log, sys, viewConfigurationType, viewCapacityInput,
+	                                                    viewCountOutput, views);
+	if (XR_SUCCEEDED(res) && viewCountOutput != NULL) {
+		oxr_log(&log, "Diagnostic views: type=%d count=%u capacity=%u", (int)viewConfigurationType,
+		        *viewCountOutput, viewCapacityInput);
+		uint32_t count = viewCapacityInput;
+		if (count > *viewCountOutput) {
+			count = *viewCountOutput;
+		}
+		if (views != NULL) {
+			for (uint32_t i = 0; i < count; ++i) {
+				oxr_log(&log,
+				        "Diagnostic view[%u]: recommended=%ux%u max=%ux%u samples=%u/%u", i,
+				        views[i].recommendedImageRectWidth, views[i].recommendedImageRectHeight,
+				        views[i].maxImageRectWidth, views[i].maxImageRectHeight,
+				        views[i].recommendedSwapchainSampleCount, views[i].maxSwapchainSampleCount);
+			}
+		}
+	}
+
+	return res;
 }
 
 

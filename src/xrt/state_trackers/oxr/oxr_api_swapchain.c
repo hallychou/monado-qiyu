@@ -25,6 +25,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#include <inttypes.h>
+
+#include "os/os_time.h"
 
 static atomic_uint g_create_swapchain_trace_count;
 static atomic_uint g_enumerate_swapchain_images_trace_count;
@@ -45,7 +48,21 @@ oxr_xrEnumerateSwapchainFormats(XrSession session,
 	OXR_VERIFY_SESSION_AND_INIT_LOG(&log, session, sess, "xrEnumerateSwapchainFormats");
 	OXR_VERIFY_SESSION_NOT_LOST(&log, sess);
 
-	return oxr_session_enumerate_formats(&log, sess, formatCapacityInput, formatCountOutput, formats);
+	XrResult res = oxr_session_enumerate_formats(&log, sess, formatCapacityInput, formatCountOutput, formats);
+	if (XR_SUCCEEDED(res) && formatCountOutput != NULL) {
+		oxr_log(&log, "Diagnostic swapchain formats: count=%u capacity=%u", *formatCountOutput,
+		        formatCapacityInput);
+		uint32_t count = formatCapacityInput;
+		if (count > *formatCountOutput) {
+			count = *formatCountOutput;
+		}
+		if (formats != NULL) {
+			for (uint32_t i = 0; i < count; ++i) {
+				oxr_log(&log, "Diagnostic swapchain format[%u]=0x%08" PRIx64, i, (uint64_t)formats[i]);
+			}
+		}
+	}
+	return res;
 }
 
 #ifdef OXR_HAVE_EXT_enumerate_swapchain_formats2
@@ -86,9 +103,13 @@ oxr_xrCreateSwapchain(XrSession session, const XrSwapchainCreateInfo *createInfo
 	unsigned int trace_index =
 	    atomic_fetch_add_explicit(&g_create_swapchain_trace_count, 1, memory_order_relaxed);
 	if (trace_index < 8) {
-		oxr_log(&log, "Frame trace: xrCreateSwapchain entered (%ux%u format=%" PRId64 " samples=%u)",
+		oxr_log(&log,
+		        "Frame trace: xrCreateSwapchain entered (%ux%u format=%" PRId64
+		        " samples=%u array=%u usage=0x%08" PRIx64 ")",
 		        createInfo != NULL ? createInfo->width : 0, createInfo != NULL ? createInfo->height : 0,
-		        createInfo != NULL ? createInfo->format : 0, createInfo != NULL ? createInfo->sampleCount : 0);
+		        createInfo != NULL ? createInfo->format : 0, createInfo != NULL ? createInfo->sampleCount : 0,
+		        createInfo != NULL ? createInfo->arraySize : 0,
+		        createInfo != NULL ? createInfo->usageFlags : (XrSwapchainUsageFlags)0);
 	}
 	OXR_VERIFY_ARG_TYPE_AND_NOT_NULL(&log, createInfo, XR_TYPE_SWAPCHAIN_CREATE_INFO);
 	OXR_VERIFY_ARG_NOT_NULL(&log, out_swapchain);
@@ -306,7 +327,14 @@ oxr_xrAcquireSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageAcquire
 
 	unsigned int trace_index =
 	    atomic_fetch_add_explicit(&g_acquire_swapchain_image_trace_count, 1, memory_order_relaxed);
+	uint_fast64_t call_entry_ns = os_monotonic_get_ns();
 	XrResult ret = sc->acquire_image(&log, sc, acquireInfo, index);
+	uint_fast64_t call_return_ns = os_monotonic_get_ns();
+	oxr_log(&log,
+	        "Frame timing: api=xrAcquireSwapchainImage size=%ux%u array=%u entry_ns=%" PRIuFAST64
+	        " return_ns=%" PRIuFAST64 " duration_ms=%.3f result=%d",
+	        sc->width, sc->height, sc->array_layer_count, call_entry_ns, call_return_ns,
+	        (double)(call_return_ns - call_entry_ns) / 1000000.0, ret);
 	if (trace_index < 8) {
 		oxr_log(&log, "Frame trace: xrAcquireSwapchainImage returned %d (index=%u)", ret,
 		        ret == XR_SUCCESS ? *index : 0);
@@ -327,7 +355,14 @@ oxr_xrWaitSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageWaitInfo *
 
 	unsigned int trace_index =
 	    atomic_fetch_add_explicit(&g_wait_swapchain_image_trace_count, 1, memory_order_relaxed);
+	uint_fast64_t call_entry_ns = os_monotonic_get_ns();
 	XrResult ret = sc->wait_image(&log, sc, waitInfo);
+	uint_fast64_t call_return_ns = os_monotonic_get_ns();
+	oxr_log(&log,
+	        "Frame timing: api=xrWaitSwapchainImage size=%ux%u array=%u entry_ns=%" PRIuFAST64
+	        " return_ns=%" PRIuFAST64 " duration_ms=%.3f result=%d",
+	        sc->width, sc->height, sc->array_layer_count, call_entry_ns, call_return_ns,
+	        (double)(call_return_ns - call_entry_ns) / 1000000.0, ret);
 	if (trace_index < 8) {
 		oxr_log(&log, "Frame trace: xrWaitSwapchainImage returned %d", ret);
 	}
@@ -347,7 +382,14 @@ oxr_xrReleaseSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageRelease
 
 	unsigned int trace_index =
 	    atomic_fetch_add_explicit(&g_release_swapchain_image_trace_count, 1, memory_order_relaxed);
+	uint_fast64_t call_entry_ns = os_monotonic_get_ns();
 	XrResult ret = sc->release_image(&log, sc, releaseInfo);
+	uint_fast64_t call_return_ns = os_monotonic_get_ns();
+	oxr_log(&log,
+	        "Frame timing: api=xrReleaseSwapchainImage size=%ux%u array=%u entry_ns=%" PRIuFAST64
+	        " return_ns=%" PRIuFAST64 " duration_ms=%.3f result=%d",
+	        sc->width, sc->height, sc->array_layer_count, call_entry_ns, call_return_ns,
+	        (double)(call_return_ns - call_entry_ns) / 1000000.0, ret);
 	if (trace_index < 8) {
 		oxr_log(&log, "Frame trace: xrReleaseSwapchainImage returned %d", ret);
 	}

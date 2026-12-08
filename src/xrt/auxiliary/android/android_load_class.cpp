@@ -531,6 +531,74 @@ android_call_runtime_activity_boolean_method(struct _JavaVM *vm,
 	return true;
 }
 
+extern "C" bool
+android_call_runtime_activity_int_boolean_method(struct _JavaVM *vm,
+                                                 void *application_context,
+                                                 const char *class_name,
+                                                 const char *method_name,
+                                                 void *activity,
+                                                 int argument,
+                                                 bool *out_result)
+{
+	if (out_result != nullptr) {
+		*out_result = false;
+	}
+	if (vm == nullptr || application_context == nullptr || class_name == nullptr || method_name == nullptr ||
+	    activity == nullptr || out_result == nullptr) {
+		U_LOG_E("Invalid arguments for loading runtime Java class %s", class_name ? class_name : "(null)");
+		return false;
+	}
+
+	jni::init(vm);
+	struct CachedMethod
+	{
+		jclass clazz;
+		jmethodID method;
+	};
+	static std::mutex cache_mutex;
+	static std::unordered_map<std::string, CachedMethod> cache;
+	const std::string key = std::string(class_name) + "#" + method_name + "(I)Z";
+	CachedMethod cached{};
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex);
+		auto it = cache.find(key);
+		if (it == cache.end()) {
+			jclass global_class = get_cached_runtime_class(
+			    static_cast<JavaVM *>(vm), static_cast<jobject>(application_context), class_name);
+			if (global_class == nullptr) {
+				return false;
+			}
+			JNIEnv *env = jni::env();
+			jmethodID method = env->GetStaticMethodID(
+			    global_class, method_name, "(Landroid/app/Activity;I)Z");
+			if (method == nullptr || env->ExceptionCheck()) {
+				env->ExceptionDescribe();
+				env->ExceptionClear();
+				U_LOG_E("Could not find static Activity/int method %s on runtime class %s", method_name, class_name);
+				return false;
+			}
+			it = cache.emplace(key, CachedMethod{global_class, method}).first;
+		}
+		cached = it->second;
+	}
+
+	JNIEnv *env = jni::env();
+	if (env == nullptr) {
+		U_LOG_E("Could not access Java environment while invoking runtime class %s", class_name);
+		return false;
+	}
+	const jboolean result = env->CallStaticBooleanMethod(
+	    cached.clazz, cached.method, static_cast<jobject>(activity), static_cast<jint>(argument));
+	if (env->ExceptionCheck()) {
+		env->ExceptionDescribe();
+		env->ExceptionClear();
+		U_LOG_E("Static method %s on runtime class %s failed", method_name, class_name);
+		return false;
+	}
+	*out_result = result == JNI_TRUE;
+	return true;
+}
+
 
 void *
 android_load_class_from_package(struct _JavaVM *vm,

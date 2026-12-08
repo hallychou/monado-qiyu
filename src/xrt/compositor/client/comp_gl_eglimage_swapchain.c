@@ -32,6 +32,7 @@
 #include <string.h>
 #include <assert.h>
 #include <stdlib.h>
+#include <inttypes.h>
 
 #ifdef XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER
 #include <android/hardware_buffer.h>
@@ -259,6 +260,11 @@ client_gl_eglimage_swapchain_create(struct xrt_compositor *xc,
 
 		AHardwareBuffer_Desc desc;
 		AHardwareBuffer_describe(native_images[i].handle, &desc);
+
+		if (i == 0 && desc.width >= 1000 && desc.height >= 1000) {
+			EGL_SC_WARN("Imported swapchain AHardwareBuffer: width=%u height=%u layers=%u format=%d usage=0x%" PRIx64,
+			            desc.width, desc.height, desc.layers, desc.format, (uint64_t)desc.usage);
+		}
 
 		if (NULL == native_buffer) {
 			EGL_SC_ERROR("eglGetNativeClientBufferANDROID failed");
