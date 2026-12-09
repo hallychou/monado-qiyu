@@ -264,7 +264,9 @@ b_system_set_system_compositor(struct b_system *bsys, struct xrt_system_composit
 void
 b_system_fill_properties(struct b_system *bsys, const char *name)
 {
-	bsys->base.properties.vendor_id = 42;
+	// Monado Project vendor ID assigned by Khronos
+	bsys->base.properties.vendor_id = 0x10001;
+
 	// The magical 247 number, is to silence warnings.
 	snprintf(bsys->base.properties.name, XRT_MAX_SYSTEM_NAME_SIZE, "Monado: %.*s", 247, name);
 	bsys->base.properties.form_factor = XRT_FORM_FACTOR_HMD;
