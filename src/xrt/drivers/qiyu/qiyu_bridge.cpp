@@ -326,7 +326,7 @@ native_start_vr(JNIEnv *env, jclass, jlong window, jfloatArray tracking_offset)
 		__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_StartVR return: false");
 		return JNI_FALSE;
 	}
-	if (!g_api.start_vr(reinterpret_cast<ANativeWindow *>(window), PL_Medium, PL_Medium)) {
+	if (!g_api.start_vr(reinterpret_cast<ANativeWindow *>(window), PL_Maximum, PL_Maximum)) {
 		__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "qiyu_StartVR return: false");
 		return JNI_FALSE;
 	}
