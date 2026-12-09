@@ -28,7 +28,6 @@ struct QiyuApi
 	decltype(&qiyu_EndVR) end_vr = nullptr;
 	decltype(&qiyu_GetDeviceInfo) get_device_info = nullptr;
 	decltype(&qiyu_SetFoveation) set_foveation = nullptr;
-	decltype(&qiyu_PredictDisplayTime) predict_display_time = nullptr;
 	decltype(&qiyu_PredictHeadPose) predict_head_pose = nullptr;
 	decltype(&qiyu_GetViewMatrix) get_view_matrix = nullptr;
 	decltype(&qiyu_SubmitFrame) submit_frame = nullptr;
@@ -79,7 +78,6 @@ load_qiyu_api()
 	       load_symbol(g_api.api_library, "qiyu_StartVR", &g_api.start_vr) &&
 	       load_symbol(g_api.api_library, "qiyu_EndVR", &g_api.end_vr) &&
 	       load_symbol(g_api.api_library, "qiyu_GetDeviceInfo", &g_api.get_device_info) &&
-	       load_symbol(g_api.api_library, "qiyu_PredictDisplayTime", &g_api.predict_display_time) &&
 	       load_symbol(g_api.api_library, "qiyu_PredictHeadPose", &g_api.predict_head_pose) &&
 	       load_symbol(g_api.api_library, "qiyu_GetViewMatrix", &g_api.get_view_matrix) &&
 	       load_symbol(g_api.api_library, "qiyu_SubmitFrame", &g_api.submit_frame) &&
@@ -240,12 +238,6 @@ native_get_device_info(JNIEnv *env, jclass, jintArray dimensions, jfloatArray fr
 	env->SetIntArrayRegion(dimensions, 0, 2, dims);
 	env->SetFloatArrayRegion(frusta, 0, 10, values);
 	return env->ExceptionCheck() ? JNI_FALSE : JNI_TRUE;
-}
-
-jfloat
-native_predict_display_time(JNIEnv *, jclass)
-{
-	return g_api.predict_display_time();
 }
 
 jboolean
@@ -689,8 +681,6 @@ JNI_OnLoad(JavaVM *vm, void *)
 	     reinterpret_cast<void *>(native_initialize)},
 	    {const_cast<char *>("nativeGetDeviceInfo"), const_cast<char *>("([I[F)Z"),
 	     reinterpret_cast<void *>(native_get_device_info)},
-	    {const_cast<char *>("nativePredictDisplayTime"), const_cast<char *>("()F"),
-	     reinterpret_cast<void *>(native_predict_display_time)},
 	    {const_cast<char *>("nativePredictHeadPose"), const_cast<char *>("(F[F[J)Z"),
 	     reinterpret_cast<void *>(native_predict_head_pose)},
 	    {const_cast<char *>("nativeGetControllerData"), const_cast<char *>("([F[I)Z"),

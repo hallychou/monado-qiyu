@@ -319,7 +319,6 @@ public final class QiyuRuntimeBootstrap {
 
     public static native boolean nativeInitializeQiyuSdk(Activity activity);
     public static native boolean nativeGetDeviceInfo(int[] dimensions, float[] frusta);
-    public static native float nativePredictDisplayTime();
     public static native boolean nativePredictHeadPose(float predictionMs, float[] pose, long[] metadata);
     public static native boolean nativeGetControllerData(float[] values, int[] states);
     public static native boolean nativeStartControllerVibration(int controllerMask, float amplitude, float duration);

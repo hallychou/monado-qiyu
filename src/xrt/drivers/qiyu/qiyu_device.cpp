@@ -112,7 +112,6 @@ struct OutputPacket
 	int64_t frame_id = -1;
 	int fence_fd = -1;
 	VkFence vk_fence = VK_NULL_HANDLE;
-	uint64_t fence_wait_ns = 0;
 	bool used_cpu_fence = false;
 	bool direct = false;
 	AHardwareBuffer *direct_buffer = nullptr;
@@ -131,7 +130,6 @@ struct Runtime
 	JavaVM *vm = nullptr;
 	jclass java_class = nullptr;
 	jmethodID get_device_info_method = nullptr;
-	jmethodID predict_display_time_method = nullptr;
 	jmethodID predict_head_pose_method = nullptr;
 	jmethodID get_controller_data_method = nullptr;
 	jmethodID start_controller_vibration_method = nullptr;
@@ -176,10 +174,6 @@ struct Runtime
 	bool output_state_logged = false;
 	bool first_output_packet_queued = false;
 	bool first_output_packet_received = false;
-	bool first_output_fence_wait_logged = false;
-	bool first_output_fence_wait_completed = false;
-	bool first_qiyu_submit_started = false;
-	bool first_qiyu_submit_returned = false;
 	bool gl_semaphore_available = false;
 	bool gl_semaphore_fd_available = false;
 	uint64_t last_output_slot_timeout_log_ns = 0;
@@ -324,7 +318,6 @@ cache_bridge_methods(JNIEnv *env)
 	};
 	Method methods[] = {
 	    {"nativeGetDeviceInfo", "([I[F)Z", &g_runtime.get_device_info_method},
-	    {"nativePredictDisplayTime", "()F", &g_runtime.predict_display_time_method},
 	    {"nativePredictHeadPose", "(F[F[J)Z", &g_runtime.predict_head_pose_method},
 	    {"nativeGetControllerData", "([F[I)Z", &g_runtime.get_controller_data_method},
 	    {"startControllerVibrationOnUiThread", "(IFF)Z", &g_runtime.start_controller_vibration_method},
@@ -387,17 +380,6 @@ get_device_info(JNIEnv *env, qiyu_DeviceInfo *out_info)
 	env->DeleteLocalRef(dimensions);
 	env->DeleteLocalRef(frusta);
 	return success;
-}
-
-bool
-predict_display_time(JNIEnv *env, float *out_display_time_ms)
-{
-	if (env == nullptr || out_display_time_ms == nullptr) {
-		return false;
-	}
-
-	*out_display_time_ms = env->CallStaticFloatMethod(g_runtime.java_class, g_runtime.predict_display_time_method);
-	return check_jni_result(env, "nativePredictDisplayTime");
 }
 
 bool
@@ -951,12 +933,6 @@ call_submit_direct_frame(
 void
 qiyu_fence_worker()
 {
-	uint64_t timing_window_start_ns = 0;
-	uint64_t fence_wait_total_ns = 0;
-	uint64_t fence_wait_max_ns = 0;
-	uint32_t timing_frame_count = 0;
-	uint32_t cpu_fence_frame_count = 0;
-
 	for (;;) {
 		OutputPacket packet{};
 		{
@@ -971,33 +947,12 @@ qiyu_fence_worker()
 			g_runtime.fence_worker_frame_id = packet.frame_id;
 		}
 
-		const uint64_t fence_wait_start_ns = os_monotonic_get_ns();
 		bool fence_ready = true;
 		if (packet.vk_fence != VK_NULL_HANDLE) {
-			{
-				std::lock_guard<std::mutex> lock(g_runtime.mutex);
-				if (!g_runtime.first_output_fence_wait_logged) {
-					g_runtime.first_output_fence_wait_logged = true;
-					U_LOG_W("Qiyu fence worker is waiting for its first Vulkan output fence");
-				}
-			}
 			packet.used_cpu_fence = true;
 			fence_ready = wait_for_vulkan_fence(g_runtime.output_vk, packet.vk_fence);
 			packet.vk_fence = VK_NULL_HANDLE;
-			bool log_fence_completion = false;
-			{
-				std::lock_guard<std::mutex> lock(g_runtime.mutex);
-				if (!g_runtime.first_output_fence_wait_completed) {
-					g_runtime.first_output_fence_wait_completed = true;
-					log_fence_completion = true;
-				}
-			}
-			if (log_fence_completion) {
-				U_LOG_W("First Qiyu Vulkan fence wait completed: frame=%lld ready=%d",
-				        static_cast<long long>(packet.frame_id), fence_ready);
-			}
 		}
-		packet.fence_wait_ns = os_monotonic_get_ns() - fence_wait_start_ns;
 
 		bool queued_ready_packet = false;
 		DirectImageUse released_direct_use{};
@@ -1025,28 +980,6 @@ qiyu_fence_worker()
 			        static_cast<long long>(packet.frame_id));
 		}
 
-		if (fence_ready) {
-			if (timing_window_start_ns == 0) {
-				timing_window_start_ns = fence_wait_start_ns;
-			}
-			fence_wait_total_ns += packet.fence_wait_ns;
-			fence_wait_max_ns = std::max(fence_wait_max_ns, packet.fence_wait_ns);
-			++timing_frame_count;
-			cpu_fence_frame_count += packet.used_cpu_fence ? 1 : 0;
-			const uint64_t now_ns = os_monotonic_get_ns();
-			if (now_ns - timing_window_start_ns >= 1000000000) {
-				const double frame_count = static_cast<double>(timing_frame_count);
-				U_LOG_W("Qiyu fence worker timing: frames=%u cpu_fence=%u wait_avg/max_ms=%.2f/%.2f",
-				        timing_frame_count, cpu_fence_frame_count,
-				        static_cast<double>(fence_wait_total_ns) / frame_count / 1000000.0,
-				        static_cast<double>(fence_wait_max_ns) / 1000000.0);
-				timing_window_start_ns = now_ns;
-				fence_wait_total_ns = 0;
-				fence_wait_max_ns = 0;
-				timing_frame_count = 0;
-				cpu_fence_frame_count = 0;
-			}
-		}
 		g_runtime.condition.notify_all();
 	}
 	{
@@ -1119,10 +1052,6 @@ qiyu_worker(ANativeWindow *window)
 		int32_t older_slot = kInvalidOutputSlot;
 		uint64_t last_update_ns = 0;
 		uint64_t last_submit_failure_log_ns = 0;
-		uint64_t timing_window_start_ns = 0;
-		uint64_t qiyu_call_total_ns = 0;
-		uint64_t qiyu_call_max_ns = 0;
-		uint32_t timing_frame_count = 0;
 		uint32_t stale_frames_dropped_since_log = 0;
 		for (;;) {
 			OutputPacket packet;
@@ -1232,20 +1161,6 @@ qiyu_worker(ANativeWindow *window)
 				    last_update_ns == 0 ? 0.0f
 				                        : static_cast<float>(now_ns - last_update_ns) / 1000000000.0f;
 				last_update_ns = now_ns;
-				bool log_submit_start = false;
-				{
-					std::lock_guard<std::mutex> lock(g_runtime.mutex);
-					if (!g_runtime.first_qiyu_submit_started) {
-						g_runtime.first_qiyu_submit_started = true;
-						log_submit_start = true;
-					}
-				}
-				if (log_submit_start) {
-					U_LOG_W("Calling qiyu_SubmitFrame for the first %s frame %lld",
-					        packet.direct ? "direct" : "composed",
-					        static_cast<long long>(packet.frame_id));
-				}
-				const uint64_t qiyu_call_start_ns = os_monotonic_get_ns();
 				ScopedJNIEnv scoped_env(g_runtime.vm);
 				if (scoped_env.get() != nullptr) {
 					submitted =
@@ -1254,38 +1169,10 @@ qiyu_worker(ANativeWindow *window)
 					                                   delta_time)
 					        : call_submit_frame(scoped_env.get(), packet, snapshot, delta_time);
 				}
-				const uint64_t qiyu_call_end_ns = os_monotonic_get_ns();
-				bool log_submit_return = false;
 				{
 					std::lock_guard<std::mutex> lock(g_runtime.mutex);
-					if (!g_runtime.first_qiyu_submit_returned) {
-						g_runtime.first_qiyu_submit_returned = true;
-						log_submit_return = true;
-					}
 					g_runtime.output_worker_stage = OutputWorkerStage::Idle;
 					g_runtime.output_worker_frame_id = -1;
-				}
-				if (log_submit_return) {
-					U_LOG_W("qiyu_SubmitFrame returned for the first composed frame: accepted=%d",
-					        submitted);
-				}
-				if (timing_window_start_ns == 0) {
-					timing_window_start_ns = qiyu_call_start_ns;
-				}
-				const uint64_t qiyu_call_ns = qiyu_call_end_ns - qiyu_call_start_ns;
-				qiyu_call_total_ns += qiyu_call_ns;
-				qiyu_call_max_ns = std::max(qiyu_call_max_ns, qiyu_call_ns);
-				++timing_frame_count;
-				if (qiyu_call_end_ns - timing_window_start_ns >= 1000000000) {
-					const double frame_count = static_cast<double>(timing_frame_count);
-					U_LOG_W("Qiyu submit worker timing: frames=%u qiyu_call_avg/max_ms=%.2f/%.2f",
-					        timing_frame_count,
-					        static_cast<double>(qiyu_call_total_ns) / frame_count / 1000000.0,
-					        static_cast<double>(qiyu_call_max_ns) / 1000000.0);
-					timing_window_start_ns = qiyu_call_end_ns;
-					qiyu_call_total_ns = 0;
-					qiyu_call_max_ns = 0;
-					timing_frame_count = 0;
 				}
 				if (!submitted && now_ns - last_submit_failure_log_ns >= 1000000000) {
 					U_LOG_E("Qiyu did not accept %s frame %lld",
@@ -2168,9 +2055,6 @@ hmd_get_pose(xrt_device *, xrt_input_name name, int64_t at_timestamp_ns, xrt_spa
 	*out_relation = {};
 	qiyu_HeadPoseState pose_state{};
 	int64_t selected_delta_ns = INT64_MAX;
-	bool used_snapshot = false;
-	const char *pose_source = "snapshot";
-	float prediction_ms = -1.0f;
 	{
 		std::lock_guard<std::mutex> lock(g_runtime.mutex);
 		const FrameSnapshot *best = nullptr;
@@ -2191,7 +2075,6 @@ hmd_get_pose(xrt_device *, xrt_input_name name, int64_t at_timestamp_ns, xrt_spa
 		        : std::llabs(static_cast<int64_t>(best->head_pose.expectedDisplayTimeNs) - at_timestamp_ns);
 		if (best != nullptr && selected_delta_ns <= 1000000 && snapshot_prediction_delta_ns <= 1000000) {
 			pose_state = best->head_pose;
-			used_snapshot = true;
 		} else if (g_runtime.initialized) {
 			ScopedJNIEnv scoped_env(g_runtime.vm);
 			JNIEnv *env = scoped_env.get();
@@ -2200,15 +2083,13 @@ hmd_get_pose(xrt_device *, xrt_input_name name, int64_t at_timestamp_ns, xrt_spa
 			}
 			const int64_t now_ns = static_cast<int64_t>(os_monotonic_get_ns());
 			const int64_t prediction_offset_ns = at_timestamp_ns > now_ns ? at_timestamp_ns - now_ns : 0;
-			prediction_ms = static_cast<float>(prediction_offset_ns) / 1000000.0f;
-			pose_source = "predict";
+			const float prediction_ms = static_cast<float>(prediction_offset_ns) / 1000000.0f;
 			if (!std::isfinite(prediction_ms) || prediction_ms > 1000.0f ||
 			    !predict_head_pose(env, prediction_ms, &pose_state)) {
 				if (best == nullptr) {
 					return XRT_ERROR_POSE_NOT_ACTIVE;
 				}
 				pose_state = best->head_pose;
-				pose_source = "snapshot-fallback";
 				static uint64_t last_snapshot_fallback_log_ns = 0;
 				const uint64_t now_log_ns = os_monotonic_get_ns();
 				if (now_log_ns - last_snapshot_fallback_log_ns >= 1000000000) {
@@ -2226,25 +2107,6 @@ hmd_get_pose(xrt_device *, xrt_input_name name, int64_t at_timestamp_ns, xrt_spa
 
 		head_pose_from_qiyu(pose_state.pose, out_relation->pose);
 		out_relation->pose.position.y += g_runtime.tracking_height_correction.load(std::memory_order_acquire);
-		static uint64_t last_pose_lookup_log_ns = 0;
-		const uint64_t now_log_ns = os_monotonic_get_ns();
-		if (now_log_ns - last_pose_lookup_log_ns >= 250000000) {
-			const qiyu_Quaternion &raw = pose_state.pose.rotation;
-			const xrt_quat &converted = out_relation->pose.orientation;
-			U_LOG_W("Qiyu pose target=%lld source=%s pred_ms=%.3f snapshot_delta_ns=%lld pose_ns=%llu "
-			        "fetch_ns=%llu expected_ns=%llu raw_p=(%.3f,%.3f,%.3f) xr_p=(%.3f,%.3f,%.3f) "
-			        "height_correction=%.3f raw_q=(%.5f,%.5f,%.5f,%.5f) xr_q=(%.5f,%.5f,%.5f,%.5f)",
-			        static_cast<long long>(at_timestamp_ns), used_snapshot ? "snapshot" : pose_source, prediction_ms,
-			        static_cast<long long>(selected_delta_ns),
-			        static_cast<unsigned long long>(pose_state.poseTimeStampNs),
-			        static_cast<unsigned long long>(pose_state.poseFetchTimeNs),
-			        static_cast<unsigned long long>(pose_state.expectedDisplayTimeNs), pose_state.pose.position.x,
-			        pose_state.pose.position.y, pose_state.pose.position.z, out_relation->pose.position.x,
-			        out_relation->pose.position.y, out_relation->pose.position.z,
-			        g_runtime.tracking_height_correction.load(std::memory_order_relaxed), raw.x, raw.y, raw.z, raw.w,
-			        converted.x, converted.y, converted.z, converted.w);
-			last_pose_lookup_log_ns = now_log_ns;
-		}
 	}
 
 	out_relation->relation_flags = static_cast<xrt_space_relation_flags>(
@@ -2389,10 +2251,6 @@ driver_start_vr_locked(ANativeWindow *window)
 	g_runtime.first_frame_submitted = false;
 	g_runtime.first_output_packet_queued = false;
 	g_runtime.first_output_packet_received = false;
-	g_runtime.first_output_fence_wait_logged = false;
-	g_runtime.first_output_fence_wait_completed = false;
-	g_runtime.first_qiyu_submit_started = false;
-	g_runtime.first_qiyu_submit_returned = false;
 	g_runtime.output_worker_stage = OutputWorkerStage::Idle;
 	g_runtime.output_worker_frame_id = -1;
 	g_runtime.fence_worker_stage = OutputWorkerStage::Idle;
@@ -2636,22 +2494,6 @@ qiyu_driver_capture_frame(int64_t frame_id,
 		return fallback("runtime not initialized");
 	}
 
-	static bool logged_device_frusta = false;
-	if (!logged_device_frusta) {
-		const qiyu_ViewFrustum *frusta[] = {&g_runtime.device_info.frustumLeftEye, &g_runtime.device_info.frustumRightEye};
-		for (uint32_t eye = 0; eye < 2; ++eye) {
-			const qiyu_ViewFrustum &f = *frusta[eye];
-			if (f.near <= 0.0f) {
-				U_LOG_E("Qiyu returned an invalid frustum while capturing the first frame");
-				break;
-			}
-			U_LOG_W("Qiyu eye %u frustum raw=(%.4f,%.4f,%.4f,%.4f; near=%.4f) fov=(%.4f,%.4f,%.4f,%.4f)",
-			        eye, f.left, f.right, f.top, f.bottom, f.near, std::atan2(f.left, f.near),
-			        std::atan2(f.right, f.near), std::atan2(f.top, f.near), std::atan2(f.bottom, f.near));
-		}
-		logged_device_frusta = true;
-	}
-
 	ScopedJNIEnv scoped_env(g_runtime.vm);
 	JNIEnv *env = scoped_env.get();
 	if (env == nullptr) {
@@ -2676,23 +2518,6 @@ qiyu_driver_capture_frame(int64_t frame_id,
 	}
 	const float prediction_ms = static_cast<float>(prediction_offset_ns) / 1000000.0f;
 	const int64_t present_to_display_offset_ns = target_display_time_ns - desired_present_time_ns;
-	static uint64_t last_display_prediction_log_ns = 0;
-	if (prediction_reference_ns - last_display_prediction_log_ns >= 250000000) {
-		float qiyu_display_time_ms = 0.0f;
-		if (predict_display_time(env, &qiyu_display_time_ms)) {
-			const double monotonic_time_ms = static_cast<double>(prediction_reference_ns) / 1000000.0;
-			const double target_ms = static_cast<double>(target_ns) / 1000000.0;
-			const double qiyu_minus_monotonic_ms = static_cast<double>(qiyu_display_time_ms) - monotonic_time_ms;
-			const double qiyu_minus_target_lead_ms = static_cast<double>(qiyu_display_time_ms) - prediction_ms;
-			U_LOG_W("Qiyu display-time diagnostic raw_ms=%.3f monotonic_ms=%.3f target_ms=%.3f "
-			        "target_lead_ms=%.3f raw_minus_monotonic_ms=%.3f raw_minus_target_lead_ms=%.3f",
-			        qiyu_display_time_ms, monotonic_time_ms, target_ms, prediction_ms, qiyu_minus_monotonic_ms,
-			        qiyu_minus_target_lead_ms);
-		} else {
-			U_LOG_W("Qiyu display-time diagnostic call failed; keeping Monado frame target");
-		}
-		last_display_prediction_log_ns = prediction_reference_ns;
-	}
 
 	qiyu_HeadPoseState head_pose{};
 	if (!predict_head_pose(env, prediction_ms, &head_pose)) {
@@ -2705,19 +2530,6 @@ qiyu_driver_capture_frame(int64_t frame_id,
 	snapshot.prediction_ms = prediction_ms;
 	snapshot.head_pose = head_pose;
 
-	static uint64_t last_pose_sample_log_ns = 0;
-	if (prediction_reference_ns - last_pose_sample_log_ns >= 250000000) {
-		const qiyu_Quaternion &q = head_pose.pose.rotation;
-		U_LOG_W("Qiyu pose sample frame=%lld predict_ms=%.2f target_ns=%lld present_offset_ms=%.2f "
-		        "pose_ns=%llu fetch_ns=%llu expected_ns=%llu status=0x%x q=(%.5f,%.5f,%.5f,%.5f)",
-		        static_cast<long long>(frame_id), prediction_ms, static_cast<long long>(target_display_time_ns),
-		        static_cast<double>(present_to_display_offset_ns) / 1000000.0,
-		        static_cast<unsigned long long>(head_pose.poseTimeStampNs),
-		        static_cast<unsigned long long>(head_pose.poseFetchTimeNs),
-		        static_cast<unsigned long long>(head_pose.expectedDisplayTimeNs), head_pose.poseStatus, q.x, q.y, q.z,
-		        q.w);
-		last_pose_sample_log_ns = prediction_reference_ns;
-	}
 	*out_present_to_display_offset_ns = present_to_display_offset_ns;
 	return true;
 }
