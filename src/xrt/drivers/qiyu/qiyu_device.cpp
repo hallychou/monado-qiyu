@@ -1554,37 +1554,67 @@ driver_acquire_output_slot(void)
 	if (!g_runtime.start_succeeded || !g_runtime.output_initialized) {
 		return kInvalidOutputSlot;
 	}
-	const auto slot_available_or_stopping = [] {
-		if (g_runtime.stop_requested || !g_runtime.start_succeeded || !g_runtime.output_initialized) {
-			return true;
-		}
-		for (const OutputSlot &slot : g_runtime.output_slots) {
+	const auto reserve_free_slot = [] {
+		for (size_t i = 0; i < g_runtime.output_slots.size(); ++i) {
+			OutputSlot &slot = g_runtime.output_slots[i];
 			if (slot.state == OutputSlotState::Free) {
-				return true;
+				slot.state = OutputSlotState::Reserved;
+				slot.generation = g_runtime.output_generation;
+				return static_cast<uint32_t>(i);
 			}
 		}
-		return false;
+		return static_cast<uint32_t>(kOutputSlotCount);
 	};
-	if (!g_runtime.condition.wait_for(lock, kOutputSlotAcquireTimeout, slot_available_or_stopping)) {
+	uint32_t acquired_slot = reserve_free_slot();
+	DirectImageUse released_direct_use{};
+	bool timed_out = false;
+	const auto deadline = std::chrono::steady_clock::now() + kOutputSlotAcquireTimeout;
+	while (acquired_slot == kOutputSlotCount && !g_runtime.stop_requested &&
+	       g_runtime.start_succeeded && g_runtime.output_initialized) {
+		if (!g_runtime.ready_output_queue.empty()) {
+			const OutputPacket &stale_packet = g_runtime.ready_output_queue.front();
+			if (stale_packet.used_cpu_fence || native_fence_is_signaled(stale_packet.fence_fd)) {
+				OutputPacket discarded = stale_packet;
+				g_runtime.ready_output_queue.pop_front();
+				if (discarded.fence_fd >= 0) {
+					close(discarded.fence_fd);
+				}
+				OutputSlot &slot = g_runtime.output_slots[discarded.slot];
+				released_direct_use = slot.direct_use;
+				slot.direct_use = {};
+				slot.state = OutputSlotState::Reserved;
+				slot.generation = g_runtime.output_generation;
+				acquired_slot = static_cast<uint32_t>(discarded.slot);
+				break;
+			}
+		}
+
+		if (g_runtime.condition.wait_until(lock, deadline) == std::cv_status::timeout) {
+			acquired_slot = reserve_free_slot();
+			if (acquired_slot == kOutputSlotCount) {
+				timed_out = true;
+				break;
+			}
+			break;
+		}
+		acquired_slot = reserve_free_slot();
+	}
+
+	bool log_timeout = false;
+	if (timed_out) {
 		const uint64_t now_ns = os_monotonic_get_ns();
 		if (now_ns - g_runtime.last_output_slot_timeout_log_ns >= 1000000000) {
 			g_runtime.last_output_slot_timeout_log_ns = now_ns;
-			U_LOG_E("Timed out waiting for a free Qiyu output slot; skipping the frame");
-		}
-		return kInvalidOutputSlot;
-	}
-	if (g_runtime.stop_requested || !g_runtime.start_succeeded || !g_runtime.output_initialized) {
-		return kInvalidOutputSlot;
-	}
-	for (size_t i = 0; i < g_runtime.output_slots.size(); ++i) {
-		OutputSlot &slot = g_runtime.output_slots[i];
-		if (slot.state == OutputSlotState::Free) {
-			slot.state = OutputSlotState::Reserved;
-			slot.generation = g_runtime.output_generation;
-			return static_cast<int32_t>(i);
+			log_timeout = true;
 		}
 	}
-	return kInvalidOutputSlot;
+	lock.unlock();
+	release_direct_image_use(released_direct_use);
+
+	if (log_timeout) {
+		U_LOG_E("Timed out waiting for a free Qiyu output slot; skipping the frame");
+	}
+	return acquired_slot == kOutputSlotCount ? kInvalidOutputSlot : static_cast<int32_t>(acquired_slot);
 }
 
 bool
