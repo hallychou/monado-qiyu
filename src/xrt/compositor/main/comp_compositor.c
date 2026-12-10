@@ -1206,19 +1206,20 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 	c->last_frame_time_ns = os_monotonic_get_ns();
 
 #ifdef XRT_BUILD_DRIVER_QIYU
-	double scale = 0.825;
+	const uint32_t qiyu_render_width = 1344;
+	const uint32_t qiyu_render_height = 1408;
 #else
 	double scale = c->settings.viewport_scale;
-#endif
 
 	if (scale > 2.0) {
 		scale = 2.0;
 		COMP_DEBUG(c, "Clamped scale to 200%%\n");
 	}
+#endif
 
 #ifdef XRT_BUILD_DRIVER_QIYU
-	uint32_t w0 = (uint32_t)ceil(xdev->hmd->views[0].display.w_pixels * scale);
-	uint32_t h0 = (uint32_t)ceil(xdev->hmd->views[0].display.h_pixels * scale);
+	uint32_t w0 = qiyu_render_width;
+	uint32_t h0 = qiyu_render_height;
 #else
 	uint32_t w0 = (uint32_t)(xdev->hmd->views[0].display.w_pixels * scale);
 	uint32_t h0 = (uint32_t)(xdev->hmd->views[0].display.h_pixels * scale);
@@ -1298,8 +1299,8 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 	// clang-format off
 	for (uint32_t i = 0; i < view_count; ++i) {
 #ifdef XRT_BUILD_DRIVER_QIYU
-		uint32_t w = (uint32_t)ceil(xdev->hmd->views[i].display.w_pixels * scale);
-		uint32_t h = (uint32_t)ceil(xdev->hmd->views[i].display.h_pixels * scale);
+		uint32_t w = qiyu_render_width;
+		uint32_t h = qiyu_render_height;
 #else
 		uint32_t w = (uint32_t)(xdev->hmd->views[i].display.w_pixels * scale);
 		uint32_t h = (uint32_t)(xdev->hmd->views[i].display.h_pixels * scale);
