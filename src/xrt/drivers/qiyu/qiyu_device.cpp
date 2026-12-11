@@ -15,7 +15,9 @@
 #include "util/u_handles.h"
 #include "util/u_distortion_mesh.h"
 #include "util/u_logging.h"
+#include "util/u_native_images.h"
 #include "vk/vk_image_allocator.h"
+#include "xrt/xrt_allocation_collection_native.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_tracking.h"
 #include "xrt/xrt_compositor.h"
@@ -1792,17 +1794,30 @@ driver_submit_direct_projection(
 	}
 
 	auto *native_swapchain = reinterpret_cast<xrt_swapchain_native *>(swapchain);
-	AHardwareBuffer *buffer = native_swapchain->images[image_index].handle;
+	if (native_swapchain->xac == nullptr) {
+		return reject("swapchain has no native allocation collection");
+	}
+	const uint32_t native_image_count = native_swapchain->xac->image_count;
+	if (native_image_count > XRT_MAX_SWAPCHAIN_IMAGES || image_index >= native_image_count) {
+		return reject("swapchain image index is invalid");
+	}
+	std::array<xrt_image_native, XRT_MAX_SWAPCHAIN_IMAGES> native_images{};
+	if (xrt_allocation_collection_get_native_images(native_swapchain->xac, native_images.data()) != XRT_SUCCESS) {
+		return reject("could not get native swapchain images");
+	}
+	AHardwareBuffer *buffer = native_images[image_index].handle;
 	static bool logged_direct_path_ahb = false;
 	if (!logged_direct_path_ahb) {
 		U_LOG_W("DIRECT_PATH_AHB: image_index=%u handle=%p", image_index, static_cast<void *>(buffer));
 		logged_direct_path_ahb = true;
 	}
 	if (buffer == nullptr) {
+		u_native_images_unref_all(native_images.data(), native_image_count);
 		return reject("swapchain image has no AHardwareBuffer");
 	}
 	AHardwareBuffer_Desc desc{};
 	AHardwareBuffer_describe(buffer, &desc);
+	u_native_images_unref_all(native_images.data(), native_image_count);
 	if (desc.layers != 2 || desc.format != AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM ||
 	    (desc.usage & AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE) == 0 ||
 	    (desc.usage & AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT) != 0) {
