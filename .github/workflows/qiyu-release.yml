@@ -1,0 +1,102 @@
+name: Qiyu Release APK
+
+on:
+  push:
+    branches:
+      - qiyu-inprocess-runtime
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qiyu-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/qiyu-inprocess-runtime'
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out Monado
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out Qiyu Native SDK
+        uses: actions/checkout@v4
+        with:
+          repository: hallychou/QiyuNativeSDK
+          ref: main
+          path: QiyuNativeSDK
+          persist-credentials: false
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android build tools
+        run: |
+          sdkmanager --install \
+            "platforms;android-35" \
+            "build-tools;34.0.0" \
+            "ndk;26.3.11579264" \
+            "cmake;3.22.1"
+
+      - name: Build signed Qiyu Release APK
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${SIGNING_KEY:?Missing SIGNING_KEY secret}"
+          : "${ALIAS:?Missing ALIAS secret}"
+          : "${KEY_STORE_PASSWORD:?Missing KEY_STORE_PASSWORD secret}"
+          : "${KEY_PASSWORD:?Missing KEY_PASSWORD secret}"
+
+          keystore="$RUNNER_TEMP/qiyu_release.keystore"
+          trap 'rm -f "$keystore"' EXIT
+          umask 077
+          printf '%s' "$SIGNING_KEY" | base64 --decode > "$keystore"
+
+          ./gradlew --no-daemon \
+            :src:xrt:targets:openxr_android:assembleInProcessRelease \
+            "-PqiyuNativeSdkDir=$GITHUB_WORKSPACE/QiyuNativeSDK/QiyuNativeSDK" \
+            -PqiyuReleaseInstall \
+            "-Pandroid.injected.signing.store.file=$keystore" \
+            "-Pandroid.injected.signing.store.password=$KEY_STORE_PASSWORD" \
+            "-Pandroid.injected.signing.key.alias=$ALIAS" \
+            "-Pandroid.injected.signing.key.password=$KEY_PASSWORD"
+
+      - name: Verify APK and signature
+        run: |
+          set -euo pipefail
+          apk="src/xrt/targets/openxr_android/build/outputs/apk/inProcess/release/openxr_android-inProcess-release.apk"
+          test -f "$apk"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose --print-certs "$apk"
+
+          application_id=$(
+            "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk" |
+              sed -n "s/^package: name='\([^']*\)'.*/\1/p"
+          )
+          if [[ "$application_id" != "org.freedesktop.monado.openxr_runtime.in_process.qiyu_release" ]]; then
+            echo "Unexpected APK application ID: $application_id" >&2
+            exit 1
+          fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: qiyu-release-isolated-apk
+          path: src/xrt/targets/openxr_android/build/outputs/apk/inProcess/release/openxr_android-inProcess-release.apk
+          if-no-files-found: error
