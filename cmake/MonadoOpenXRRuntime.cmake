@@ -102,7 +102,9 @@ function(monado_add_openxr_runtime target)
 	endif()
 
 	if(ANDROID AND XRT_BUILD_DRIVER_QIYU)
-		set_property(TARGET ${target} APPEND_STRING PROPERTY LINK_FLAGS " -Wl,-rpath,$ORIGIN -Wl,-z,nodelete")
+		set_property(TARGET ${target} APPEND_STRING PROPERTY LINK_FLAGS
+			" -Wl,-rpath,$ORIGIN -Xlinker -z -Xlinker nodelete"
+			)
 	endif()
 
 	set(_libmonado_args)
