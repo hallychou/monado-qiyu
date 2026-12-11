@@ -1,278 +1,242 @@
-# Monado - XR Runtime (XRT)
+# Monado for QIYU
 
-<!--
-Copyright 2018-2021, Collabora, Ltd.
+本项目是在 Monado/OpenXR 运行时基础上，为 Qiyu 头显进行 Android 进程内移植与适配的分支。
+主要目标是在兼容现有 OpenXR 应用生态的同时，接入 Qiyu Native SDK，并将 Monado 的合成器输出提交到 Qiyu Runtime。
 
-SPDX-License-Identifier: CC-BY-4.0
+> 当前分支：`qiyu-inprocess-runtime`
 
-This must stay in sync with the last section!
--->
+## 移植范围
 
-> * Main homepage and documentation: <https://monado.freedesktop.org/>
-> * Promotional homepage: <https://monado.dev>
-> * Maintained at <https://gitlab.freedesktop.org/monado/monado>
-> * Latest API documentation: <https://monado.pages.freedesktop.org/monado>
-> * Continuously-updated changelog of the default branch:
->   <https://monado.pages.freedesktop.org/monado/_c_h_a_n_g_e_l_o_g.html>
+本次移植新增了以下能力：
 
-Monado is an open source XR runtime delivering immersive experiences such as VR
-and AR on mobile, PC/desktop, and any other device
-(because gosh darn people
-come up with a lot of weird hardware).
-Monado aims to be a complete and conforming implementation
-of the OpenXR API made by Khronos.
-The project is primarily developed on GNU/Linux, but also runs on Android and Windows.
-"Monado" has no specific meaning and is just a name.
+- 新增 `qiyu` 头显与手柄设备驱动，提供头部姿态、左/右控制器、手柄速度与振动输出。
+- 在 Android 进程内启动、暂停、恢复和停止 Qiyu VR 会话，并在会话生命周期结束后恢复主界面。
+- 从 Monado 合成器获取 Vulkan/OpenGL 输出，转换为 Qiyu 可接收的图像，并完成每帧提交。
+- 支持标准双眼 swapchain 提交，以及可通过构建参数启用的实验性整帧双层 GLES direct projection 提交。
+- 支持输出槽队列、Vulkan fence/CPU fence 同步、AHardwareBuffer/EGL 互操作、sRGB 色彩编码及背压控制。
+- 为视网膜分辨率、全屏渲染比例、摇杆和触发器映射、手柄输入、控制器速度和地面高度修正进行了适配。
+- 增加 Qiyu SDK recenter、foveation/performance settings 和已知兼容性桩，减少与常见 OpenXR 应用插件的冲突。
+- 为旧式 Oculus 参考空间、Android 进程内会话状态及插件加载兼容性补充了迁移逻辑。
 
-## Monado source tree
+## 构建产物
 
-* `src/xrt/include` - headers that define the internal interfaces of Monado.
-* `src/xrt/compositor` - code for doing distortion and driving the display hardware of a device.
-* `src/xrt/auxiliary` - utilities and other larger components.
-* `src/xrt/drivers` - hardware drivers.
-* `src/xrt/state_trackers/oxr` - OpenXR API implementation.
-* `src/xrt/targets` - glue code and build logic to produce final binaries.
-* `src/external` - a small collection of external code and headers.
+Gradle Android 应用提供两个部署类型：
 
-## Getting Started
+- `inProcess`：在宿主应用进程内加载运行时，应用名为 `Qiyu OpenXR Runtime`。
+- `outOfProcess`：保留原有 Monado 独立进程部署模式，应用名为 `Monado XR`。
 
-Dependencies include:
+启用 Qiyu SDK 时，构建仅生成 `arm64-v8a` 产物：
 
-* [CMake][] 3.13 or newer (Note Ubuntu 18.04 only has 3.10)
-* Python 3.6 or newer
-* Vulkan headers and loader - Fedora package `vulkan-loader-devel`
-* OpenGL headers
-* Eigen3 - Debian/Ubuntu package `libeigen3-dev`
-* glslangValidator - Debian/Ubuntu package `glslang-tools`, Fedora package `glslang`.
-* libusb
-* libudev - Debian/Ubuntu package `libudev-dev`, Fedora package `systemd-devel`
-* Video 4 Linux - Debian/Ubuntu package `libv4l-dev`.
-
-Optional (but recommended) dependencies:
-
-* libxcb and xcb-xrandr development packages
-* [OpenHMD][] 0.3.0 or newer (found using pkg-config)
-
-Truly optional dependencies, useful for some drivers, app support, etc.:
-
-* Doxygen - Debian/Ubuntu package `doxygen` and `graphviz`
-* Wayland development packages
-* Xlib development packages
-* libhidapi - Debian/Ubuntu package `libhidapi-dev`
-* OpenCV
-* libuvc - Debian/Ubuntu package `libuvc-dev`
-* libjpeg
-* libbluetooth - Debian/Ubuntu package `libbluetooth-dev`
-* libsdl - Debian/Ubuntu package `libsdl2-dev`
-
-Experimental Windows support requires the Vulkan SDK and also needs or works
-best with the following vcpkg packages installed:
-
-* pthreads eigen3 libusb hidapi zlib doxygen
-
-If you have a recent [vcpkg](https://vcpkg.io) installed and use the appropriate
-CMake toolchain file, the vcpkg manifest in the Monado repository will instruct
-vcpkg to locally install the dependencies automatically. The Vulkan SDK
-installer should set the `VULKAN_SDK` Windows environment variable to point
-at the installation location (for example, `C:/VulkanSDK/1.3.250.1`), though
-make sure you open a new terminal (or open the CMake GUI) *after* doing that
-install to make sure it is available.
-
-Monado has been tested on these distributions, but is expected to work on almost
-any modern distribution.
-
-* Ubuntu 24.04, 22.04, 20.04, (18.04 may not be fully supported)
-* Debian 11 `bookworm`, 10 `buster`
-  * Up-to-date package lists can be found in our CI config file,
-    `.gitlab-ci.yml`
-* Archlinux
-
-These distributions include recent-enough versions of all the
-software to use direct mode,
-without using any external, third-party, or backported
-package sources.
-
-See also [Status of DRM Leases][drm-lease]
-for more details on specific packages, versions, and commits.
-
-Due to the lack of a OpenGL extension: GL_EXT_memory_object_fd on Intel's
-OpenGL driver, only the AMD
-radeonsi driver and the proprietary NVIDIA driver will work for OpenGL OpenXR
-clients. This is due to a requirement of the Compositor. Support status of the
-extension can be found on the [mesamatrix website][mesamatrix-ext].
-
-### CMake
-
-Build process is similar to other CMake builds,
-so something like the following will build it.
-
-Go into the source directory, create a build directory,
-and change into it.
-
-```bash
-mkdir build
-cd build
+```powershell
+.\gradlew.bat `
+  :src:xrt:targets:openxr_android:assembleInProcessDebug `
+  "-PqiyuNativeSdkDir=C:/path/to/QiyuNativeSDK/QiyuNativeSDK"
 ```
 
-Then, invoke [CMake to generate a project][cmake-generate].
-Feel free to change the build type or generator ("Ninja" is fast and parallel) as you see fit.
+发行包使用调试或 Release 版本对应的 SDK AAR：
 
-```bash
-cmake .. -DCMAKE_BUILD_TYPE=Debug -G "Unix Makefiles"
+- `qiyuapi-v8a-debug/release.aar`
+- `qiyivrsdkcore-v8a-debug/release.aar`
+- `sxrApi-v8a-debug/release.aar`
+
+SDK 根目录下还必须包含：
+
+- `Include/QiyuApi.h`
+- 对应平台和构建类型所需的 Native SDK 文件
+
+Release APK 的固定 application ID 为：
+
+```text
+org.freedesktop.monado.openxr_runtime.in_process.qiyu_release
 ```
 
-If you plan to install the runtime,
-append something like `-DCMAKE_INSTALL_PREFIX=~/.local`
-to specify the root of the install directory.
-(The default install prefix is `/usr/local`.)
+该分支不包含受分发限制的 Qiyu 私有 SDK；构建机器需要自行准备 SDK，并通过 `-PqiyuNativeSdkDir` 指定根目录。
 
-To build, [the generic CMake build commands][cmake-build] below will work on all systems,
-though you can manually invoke your build tool (`make`, `ninja`, etc.) if you prefer.
-The first command builds the runtime and docs,
-and the second, which is optional, installs the runtime under `${CMAKE_INSTALL_PREFIX}`.
+## CMake 构建选项
 
-```bash
-cmake --build .
-cmake --build . --target install
+主要新增选项如下：
+
+| 选项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `XRT_BUILD_DRIVER_QIYU` | `OFF` | 编译 Qiyu 驱动和桥接库，仅支持 Android |
+| `QIYU_NATIVE_SDK_DIR` | 空 | Qiyu Native SDK 根目录 |
+| `XRT_BUILD_QIYU_DIRECT_SUBMIT` | `OFF` | 启用实验性 direct projection 提交 |
+
+直接提交可在 Gradle 构建时显式开启：
+
+```powershell
+-PqiyuDirectSubmit=true
 ```
 
-Alternately, if using Make, the following will build the runtime and docs, then install.
-Replace `make` with `ninja` if you used the Ninja generator.
+未启用直接提交时，默认走较通用的双眼 swapchain 提交路径。Debug 和 Release 构建会分别选择 SDK 的 Debug/Release AAR。
 
-```bash
-make
-make install
+## Android 进程内加载
+
+进程内适配由 `QiyuRuntimeBootstrap` 和原生 `qiyu_bridge` 共同完成：
+
+1. 从运行时 APK 提取并复制 SDK Native Library。
+2. 将宿主客户端的资源和 Dex 加载至运行时加载器可访问的目录。
+3. 按依赖顺序加载 `libashreader.so`、`libsxrapi.so`、`libqiyivrsdkcore.so`、`libqiyuapi.so` 和 `libqiyu_bridge.so`。
+4. 将宿主 `Activity` 注册到生命周期回调，并同步暂停、恢复和销毁状态。
+5. 在 SDK 释放后延迟检查前台任务，避免插件初始化时提前卸载 SDK，并在需要时返回 Qiyu Home。
+
+相关实现位于：
+
+- [`QiyuRuntimeBootstrap.java`](src/xrt/targets/openxr_android/src/main/java/org/freedesktop/monado/openxr_runtime/QiyuRuntimeBootstrap.java)
+- [`qiyu_bridge.cpp`](src/xrt/drivers/qiyu/qiyu_bridge.cpp)
+- [`qiyu_device.cpp`](src/xrt/drivers/qiyu/qiyu_device.cpp)
+
+## 核心数据流与时序
+
+### Android 进程内运行时生命周期
+
+```mermaid
+sequenceDiagram
+    participant App as OpenXR 应用
+    participant Loader as OpenXR Loader
+    participant Java as QiyuRuntimeBootstrap
+    participant Bridge as qiyu_bridge
+    participant SDK as Qiyu Native SDK
+    participant Monado as Monado 运行时
+
+    App->>Loader: 加载 OpenXR Runtime
+    Loader->>Java: initializeQiyuSdk(Activity)
+    Java->>Java: 注入资源、Native Library 与 Dex
+    Java->>Bridge: 加载 libqiyu_bridge.so
+    Bridge->>SDK: 初始化 SXR/Qiyu API
+    Java->>Monado: nativeInitializeQiyuSdk(Activity)
+    Monado->>SDK: 注册设备与活动生命周期
+    App->>Monado: xrBeginSession / xrBeginFrame
+    Monado->>Bridge: 启动或恢复 VR
+    Bridge->>SDK: StartVR / Resume VR
+
+    App->>Monado: xrEndFrame
+    Monado->>Monado: 等待合成器完成本帧
+    Monado->>Bridge: 提交输出槽
+    Bridge->>SDK: SubmitFrame
+
+    App->>Monado: xrEndSession
+    Monado->>Bridge: Pause / Stop VR
+    Bridge->>SDK: EndVR
+    Monado-->>Java: 安排 SDK 延迟释放
+    Java->>SDK: Release
+    Java->>Java: 检查前台任务并按需返回 Home
 ```
 
-Documentation can be browsed by opening `doc/html/index.html` in the build directory in a web browser.
+### 双眼 swapchain 提交数据流
 
-## Getting started using OpenXR with Monado
-
-This implements the [OpenXR][] API,
-so to do anything with it, you'll need an application
-that uses OpenXR, along with the OpenXR loader.
-The OpenXR loader is a glue library that connects OpenXR applications to OpenXR runtimes such as Monado
-It determines which runtime to use by looking for the config file `active_runtime.json` (either a symlink to
-or a copy of a runtime manifest) in the usual XDG config paths
-and processes environment variables such as `XR_RUNTIME_JSON=/usr/share/openxr/0/openxr_monado.json`.
-It can also insert OpenXR API Layers without the application or the runtime having to do it.
-
-You can use the `hello_xr` sample provided with the OpenXR SDK.
-
-The OpenXR loader can be pointed to a runtime json file in a nonstandard location with the environment variable `XR_RUNTIME_JSON`. Example:
-
-```bash
-XR_RUNTIME_JSON=~/monado/build/openxr_monado-dev.json ./openxr-example
+```mermaid
+flowchart LR
+    A[OpenXR 应用] -->|xrAcquireSwapchainImage| B[Monado swapchain]
+    B --> C[Compositor 渲染左/右眼]
+    C --> D[Vulkan 命令与输出槽]
+    D --> E[等待 fence / EGL 同步]
+    E --> F[Qiyu Native Buffer]
+    F --> G[qiyu_device 输出队列]
+    G --> H[qiyu_bridge JNI]
+    H --> I[Qiyu SDK SubmitFrame]
+    I --> J[头显显示]
 ```
 
-For ease of development Monado creates a runtime manifest file in its build directory using an absolute path to the
-Monado runtime in the build directory called `openxr_monado-dev.json`. Pointing `XR_RUNTIME_JSON` to this
-file allows using Monado after building, without installing.
+默认提交路径使用左右眼独立输出槽，并由提交线程和 fence 线程分工：
 
-Note that the loader can always find and load the runtime
-if the path to the runtime library given in the json manifest is an absolute path,
-but if a relative path like `libopenxr_monado.so.0` is given,
-then `LD_LIBRARY_PATH` must include the directory that contains `libopenxr_monado.so.0`.
-The absolute path in `openxr_monado-dev.json` takes care of this for you.
+```mermaid
+sequenceDiagram
+    participant App as 应用 swapchain
+    participant Comp as Monado Compositor
+    participant Slot as 输出槽
+    participant Submit as 提交线程
+    participant Fence as fence 线程
+    participant SDK as Qiyu SDK
 
-Distribution packages for monado may provide the  "active runtime" file `/etc/xdg/openxr/1/active_runtime.json`.
-In this case the loader will automatically use Monado when starting an OpenXR application. This global configuration
-can be overridden on a per user basis by creating `~/.config/openxr/1/active_runtime.json`.
-
-## Direct mode
-
-On AMD and Intel GPUs our direct mode code requires a connected HMD to have
-the `non-desktop` xrandr property set to 1.
-Only the most common HMDs have the needed quirks added to the linux kernel.
-
-If you know that your HMD lacks the quirk you can run this command **before** or
-after connecting the HMD and it will have it. Where `HDMI-A-0` is the xrandr
-output name where you plug the HMD in.
-
-```bash
-xrandr --output HDMI-A-0 --prop --set non-desktop 1
+    App->>Comp: 提交本帧左右眼图像
+    Comp->>Slot: 获取空闲 slot
+    Slot->>Slot: 保存 VkImage、frame_id 与快照
+    Comp->>Slot: 结束录制并生成 Vulkan/CPU fence
+    Slot->>Submit: 入队 OutputPacket
+    Submit->>Fence: 等待 GPU 或 EGL fence
+    Fence-->>Submit: fence 已满足
+    Submit->>SDK: submitFrame(slot, frame_id)
+    SDK-->>Submit: 接受或拒绝本帧
+    Submit->>Slot: 标记完成并释放槽
 ```
 
-You can verify that it stuck with the command.
+### Experimental direct projection 提交
 
-```bash
-xrandr --prop
+启用 `XRT_BUILD_QIYU_DIRECT_SUBMIT=ON` 后，可绕过左右眼独立纹理输出，改为读取应用提交的整帧图像集合：
+
+```mermaid
+flowchart LR
+    A[应用提交整帧投影交换链] --> B{配置为双层 GLES}
+    B -->|是| C[解析左右眼 FOV 与 flip_y]
+    C --> D[从 swapchain allocation 获取 AHardwareBuffer]
+    D --> E[创建或复用 EGL 图像纹理]
+    E --> F[提交 direct projection 与 frame_id]
+    F --> G[Qiyu SDK]
+    B -->|否| H[回退双眼 swapchain 路径]
 ```
 
-## Running Vulkan Validation
+该路径同时保留缺省的双眼交换链提交逻辑；图像格式、分辨率或同步条件不满足时，不会修改或破坏应用侧 swapchain，并由现有输出槽流程继续处理。
 
-To run Monado with Vulkan validation the loader's layer functionality can be used.
+## 自动发布
+
+GitHub Actions 工作流会在 `qiyu-inprocess-runtime` 分支推送或手动触发时：
+
+1. 检出本仓库与 `hallychou/QiyuNativeSDK`。
+2. 安装 Java 17、Android SDK、NDK、CMake 和 `glslangValidator`。
+3. 使用仓库 Secrets 解码并加载签名密钥。
+4. 构建签名后的 `inProcessRelease` APK。
+5. 使用 `apksigner` 和 `aapt` 验证签名及 application ID。
+6. 将 APK 上传为 `qiyu-release-isolated-apk` 构件。
+
+工作流需要配置以下 GitHub Actions Secrets：
+
+- `SIGNING_KEY`：Base64 编码的 Android keystore
+- `ALIAS`
+- `KEY_STORE_PASSWORD`
+- `KEY_PASSWORD`
+
+工作流文件：[`.github/workflows/qiyu-release.yml`](.github/workflows/qiyu-release.yml)
+
+## 构建依赖
+
+除 Monado 原有 Android 构建依赖外，建议准备：
+
+- JDK 17
+- Android SDK Platform 35
+- Android Build Tools 34.0.0
+- Android NDK 26.3.11579264
+- CMake 3.22.1
+- `glslangValidator`
+- Eigen（未在本机发现时可由 Gradle 下载）
+- 可用的 Qiyu Native SDK
+
+本地构建示例：
+
+```powershell
+$env:JAVA_HOME = "C:/path/to/jdk-17"
+.\gradlew.bat `
+  :src:xrt:targets:openxr_android:assembleInProcessRelease `
+  "-PqiyuNativeSdkDir=C:/path/to/QiyuNativeSDK/QiyuNativeSDK" `
+  -PqiyuReleaseInstall
 ```
-VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation ./build/src/xrt/targets/service/monado-service
-```
-The same can be done when launching a Vulkan client.
 
-If you want a backtrace to be produced at validation errors, create a `vk_layer_settings.txt`
-file with the following content:
-```
-khronos_validation.debug_action = VK_DBG_LAYER_ACTION_LOG_MSG,VK_DBG_LAYER_ACTION_BREAK
-khronos_validation.report_flags = error,warn
-khronos_validation.log_filename = stdout
-```
+## 注意事项
 
-## Coding style and formatting
+- 本分支面向 Qiyu Android 设备，主要验证 ABI 为 `arm64-v8a`。
+- Qiyu Native SDK 为外部专有依赖，不随此仓库分发。
+- direct projection 提交目前仍是实验性路径，默认关闭。
+- 进程内生命周期和宿主插件加载顺序较为敏感；日志标签可使用 `QiyuRuntimeBootstrap`、`qiyu_bridge` 和 `qiyu_device` 排查。
+- 开发期间优先使用 Debug AAR，并保留原始 Android 日志以便定位 EGL/fence、SDK 初始化及设备生命周期问题。
 
-[clang-format][] is used,
-and a `.clang-format` config file is present in the repo
-to allow your editor to use them.
+## 已知不足
 
-To manually apply clang-format to every non-external source file in the tree,
-run this command in the source dir with a `sh`-compatible shell
-(Git for Windows git-bash should be OK):
+- **direct projection 尚未稳定**：该路径仍需通过 `-PqiyuDirectSubmit=true` 或对应 CMake 开关显式启用，图像格式、两层投影布局、颜色空间和设备固件兼容性仍可能存在差异。
+- **兼容性主要依赖运行时桩和特例**：已包含 foveation、性能等级、legacy Oculus reference space 等兼容逻辑，但未覆盖所有应用或厂商插件的私有行为。
+- **转头时偶发卡顿或短暂掉帧**：部分应用在快速转头时可能出现偶发卡顿，表现为画面短暂停顿或不连续。当前已加入输出槽回收、最新帧提交和 fence 等待逻辑，但根因仍可能涉及应用帧时序、合成器调度、Qiyu SDK 提交延迟或 GPU 驱动，尚未形成稳定复现和根因结论。
+- **90 Hz 模式偶发掉帧**：在 90 Hz 刷新率下，偶发帧提交超时、错过显示周期或渲染占用过长时可能出现掉帧，进而表现为转头短暂停顿或画面不连续。当前缺少稳定的帧时序数据，尚无法区分是应用提交延迟、合成器反压、fence 等待、Qiyu Native SDK 调度还是设备固件能力问题。
 
-```bash
-scripts/format-project.sh
-```
+## 许可与贡献
 
-You can optionally put something like `CLANG_FORMAT=clang-format-7` before that command
-if your clang-format binary isn't named `clang-format`.
-**Note that you'll typically prefer** to use something like `git clang-format`
-to re-format only your changes, in case version differences in tools result in overall format changes.
-The CI "style" job currently runs on Debian Bullseye, so it has clang-format-11.
-
-[OpenHMD]: http://openhmd.net
-[drm-lease]: https://haagch.frickel.club/#!drmlease%2Emd
-[OpenXR]: https://khronos.org/openxr
-[clang-format]: https://releases.llvm.org/7.0.0/tools/clang/docs/ClangFormat.html
-[cmake-build]: https://cmake.org/cmake/help/v3.12/manual/cmake.1.html#build-tool-mode
-[cmake-generate]: https://cmake.org/cmake/help/v3.12/manual/cmake.1.html
-[CMake]: https://cmake.org
-[mesamatrix-ext]: https://mesamatrix.net/#Version_ExtensionsthatarenotpartofanyOpenGLorOpenGLESversion
-
-## Contributing, Code of Conduct
-
-See `CONTRIBUTING.md` for details of contribution guidelines. GitLab Issues and
-Merge Requests are the preferred way to discuss problems, suggest enhancements,
-or submit changes for review. **In case of a security issue**, you should choose
-the "confidential" option when using the GitLab issues page. For highest
-security, you can send encrypted email (using GPG/OpenPGP) to Rylie Pavlik at
-<rylie.pavlik@collabora.com> and using the associated key from
-<https://keys.openpgp.org/vks/v1/by-fingerprint/45207B2B1E53E1F2755FF63CC5A2D593A61DBC9D>.
-
-Please note that this project is released with a Contributor Code of Conduct.
-By participating in this project you agree to abide by its terms.
-
-We follow the standard freedesktop.org code of conduct,
-available at <https://www.freedesktop.org/wiki/CodeOfConduct/>,
-which is based on the [Contributor Covenant](https://www.contributor-covenant.org).
-
-Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported by contacting:
-
-* First-line project contacts:
-  * Rylie Pavlik <rylie.pavlik@collabora.com>
-  * Frederic Plourde <frederic.plourde@collabora.com>
-  * Jakob Bornecrantz <tbornecrantz@nvidia.com>
-* freedesktop.org contacts: see most recent list at <https://www.freedesktop.org/wiki/CodeOfConduct/>
-
-Code of Conduct section excerpt adapted from the
-[Contributor Covenant](https://www.contributor-covenant.org), version 1.4.1,
-available at
-<https://www.contributor-covenant.org/version/1/4/code-of-conduct.html>, and
-from the freedesktop.org-specific version of that code, available at
-<https://www.freedesktop.org/wiki/CodeOfConduct/>, used under CC-BY-4.0.
+本仓库继续遵循 Monado 上游的许可证及贡献规范。
+修改和新增源文件应保留相应的 SPDX 标识；提交前请按仓库现有格式运行格式化与构建检查。
