@@ -35,6 +35,9 @@ struct QiyuApi
 	decltype(&qiyu_IsControllerInit) is_controller_init = nullptr;
 	decltype(&qiyu_GetControllerData) get_controller_data = nullptr;
 	decltype(&qiyu_StartControllerVibration) start_controller_vibration = nullptr;
+	void (*recenter_init)(void *, int) = nullptr;
+	void *recenter_instance = nullptr;
+	bool recenter_initialized = false;
 };
 
 QiyuApi g_api;
@@ -92,8 +95,31 @@ load_qiyu_api()
 			__android_log_print(ANDROID_LOG_WARN, "QiyuBridge",
 			                    "Qiyu SDK foveation control is unavailable");
 		}
+
+		g_api.recenter_init = reinterpret_cast<decltype(g_api.recenter_init)>(
+		    dlsym(g_api.core_library, "_ZN10QiyiVRCore12QiyuRecenter4initEi"));
+		g_api.recenter_instance = dlsym(
+		    g_api.core_library,
+		    "_ZZN10QiyiVRCore9SingletonINS_12QiyuRecenterEE8InstanceEvE8instance");
+		if (g_api.recenter_init == nullptr || g_api.recenter_instance == nullptr) {
+			__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge",
+			                    "Qiyu SDK recenter UI entry points are unavailable");
+		}
 	}
 	return loaded;
+}
+
+void
+update_qiyu_sdk(float delta_time)
+{
+	if (!g_api.recenter_initialized && g_api.recenter_init != nullptr &&
+	    g_api.recenter_instance != nullptr) {
+		// QiyuRecenter uses 1 for GLES, unlike qiyu_GraphicsApi.
+		g_api.recenter_init(g_api.recenter_instance, 1);
+		g_api.recenter_initialized = true;
+		__android_log_print(ANDROID_LOG_INFO, "QiyuBridge", "Initialized Qiyu SDK recenter UI");
+	}
+	g_api.update(delta_time);
 }
 
 bool
@@ -417,7 +443,7 @@ native_submit_frame(JNIEnv *env,
 	static uint32_t timing_frame_count = 0;
 
 	const auto update_start = Clock::now();
-	g_api.update(delta_time);
+	update_qiyu_sdk(delta_time);
 	const uint64_t update_ns =
 	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - update_start).count());
 	const auto submit_start = Clock::now();
@@ -513,7 +539,7 @@ native_submit_direct_frame(
 		memcpy(layer.imageCoords.TransformMatrix, identity, sizeof(identity));
 	}
 
-	g_api.update(delta_time);
+	update_qiyu_sdk(delta_time);
 	return g_api.submit_frame(frame) ? JNI_TRUE : JNI_FALSE;
 }
 

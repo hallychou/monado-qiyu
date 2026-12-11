@@ -6,6 +6,7 @@ import android.app.Application;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.res.AssetManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -89,6 +90,7 @@ public final class QiyuRuntimeBootstrap {
             File clientNativeLibraryDir =
                     new File(activity.getFilesDir(), "qiyu-native-libs");
             if (!dexInjected) {
+                addRuntimeAssetsToClientAssetManager(activity, runtimeNativeLibraryDir);
                 copyRuntimeNativeLibraries(runtimeNativeLibraryDir, clientNativeLibraryDir);
                 addRuntimeDexToClientLoader(
                         activity.getClassLoader(), runtimeNativeLibraryDir, clientNativeLibraryDir,
@@ -255,8 +257,7 @@ public final class QiyuRuntimeBootstrap {
             File clientNativeLibraryDir, File optimizedDirectory) {
         try {
             synchronized (clientLoader) {
-                File runtimeApk =
-                        new File(new File(runtimeNativeLibraryDir).getParentFile().getParentFile(), "base.apk");
+                File runtimeApk = getRuntimeApk(runtimeNativeLibraryDir);
                 Class<?> dexPathListClass = Class.forName("dalvik.system.DexPathList");
                 Constructor<?> constructor = dexPathListClass.getDeclaredConstructor(
                         ClassLoader.class, String.class, String.class, File.class);
@@ -302,6 +303,34 @@ public final class QiyuRuntimeBootstrap {
         } catch (ReflectiveOperationException | ClassCastException e) {
             throw new IllegalStateException("Could not expose Runtime DEX classes to the client ClassLoader", e);
         }
+    }
+
+    private static void addRuntimeAssetsToClientAssetManager(Activity activity, String runtimeNativeLibraryDir) {
+        File runtimeApk = getRuntimeApk(runtimeNativeLibraryDir);
+        if (!runtimeApk.isFile()) {
+            throw new IllegalStateException("Qiyu runtime APK is unavailable: " + runtimeApk);
+        }
+        try {
+            Method addAssetPath = AssetManager.class.getDeclaredMethod("addAssetPath", String.class);
+            addAssetPath.setAccessible(true);
+            int cookie = (Integer) addAssetPath.invoke(activity.getAssets(), runtimeApk.getAbsolutePath());
+            if (cookie == 0) {
+                throw new IllegalStateException("Could not add Qiyu runtime assets from " + runtimeApk);
+            }
+            Log.i(TAG, "Added Qiyu runtime assets to host AssetManager");
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Could not expose Qiyu runtime assets to the host AssetManager", e);
+        }
+    }
+
+    private static File getRuntimeApk(String runtimeNativeLibraryDir) {
+        File libraryDirectory = new File(runtimeNativeLibraryDir).getParentFile();
+        File applicationDirectory = libraryDirectory == null ? null : libraryDirectory.getParentFile();
+        if (applicationDirectory == null) {
+            throw new IllegalStateException("Invalid Qiyu runtime native library directory: "
+                    + runtimeNativeLibraryDir);
+        }
+        return new File(applicationDirectory, "base.apk");
     }
 
     private static Field findField(Class<?> type, String name) throws NoSuchFieldException {
