@@ -96,7 +96,6 @@ struct DirectTexture
 	AHardwareBuffer *buffer = nullptr;
 	EGLImageKHR egl_image = EGL_NO_IMAGE_KHR;
 	GLuint texture = 0;
-	bool srgb = false;
 };
 
 struct OutputSlot
@@ -117,7 +116,6 @@ struct OutputPacket
 	bool used_cpu_fence = false;
 	bool direct = false;
 	AHardwareBuffer *direct_buffer = nullptr;
-	bool srgb = false;
 	bool flip_y = false;
 	FrameSnapshot snapshot{};
 };
@@ -170,7 +168,6 @@ struct Runtime
 	bool output_init_complete = false;
 	bool output_init_succeeded = false;
 	bool output_initialized = false;
-	bool egl_srgb_image_available = false;
 	bool native_fence_sync_available = false;
 	bool first_frame_submitted = false;
 	bool output_state_logged = false;
@@ -622,8 +619,6 @@ create_output_gl(EGLDisplay display, EGLint egl_major, EGLint egl_minor, bool *o
 	*out_native_fence_sync = false;
 	const char *extensions = eglQueryString(display, EGL_EXTENSIONS);
 	const bool has_native_buffer = has_egl_extension(extensions, "EGL_ANDROID_image_native_buffer");
-	g_runtime.egl_srgb_image_available =
-	    has_egl_extension(extensions, "EGL_KHR_gl_colorspace") || egl_major > 1 || (egl_major == 1 && egl_minor >= 5);
 	const bool has_native_fence = has_egl_extension(extensions, "EGL_ANDROID_native_fence_sync");
 	const bool has_khr_wait_sync = has_egl_extension(extensions, "EGL_KHR_wait_sync");
 	const bool has_core_wait_sync = egl_major > 1 || (egl_major == 1 && egl_minor >= 5);
@@ -712,29 +707,20 @@ create_output_gl(EGLDisplay display, EGLint egl_major, EGLint egl_minor, bool *o
 }
 
 bool
-get_direct_texture(EGLDisplay display, AHardwareBuffer *buffer, bool srgb, GLuint *out_texture)
+get_direct_texture(EGLDisplay display, AHardwareBuffer *buffer, GLuint *out_texture)
 {
 	if (buffer == nullptr || out_texture == nullptr || g_runtime.image_target_texture_storage == nullptr) {
 		return false;
 	}
 	auto existing = g_runtime.direct_textures.find(buffer);
 	if (existing != g_runtime.direct_textures.end()) {
-		if (existing->second.srgb != srgb) {
-			U_LOG_E("A cached Qiyu direct texture was requested with a different color space");
-			return false;
-		}
 		*out_texture = existing->second.texture;
 		return true;
-	}
-	if (srgb && !g_runtime.egl_srgb_image_available) {
-		return false;
 	}
 
 	static bool logged_direct_texture_colorspace = false;
 	if (!logged_direct_texture_colorspace) {
-		U_LOG_W("DIRECT_PATH_EGL_COLORSPACE: srgb=%d attribute=%s",
-		        srgb,
-		        srgb ? "EGL_GL_COLORSPACE_SRGB_KHR" : "default linear");
+		U_LOG_W("DIRECT_PATH_EGL_COLORSPACE: using the default EGLImage colorspace to match the intermediate path");
 		logged_direct_texture_colorspace = true;
 	}
 
@@ -751,12 +737,10 @@ get_direct_texture(EGLDisplay display, AHardwareBuffer *buffer, bool srgb, GLuin
 		U_LOG_E("eglGetNativeClientBufferANDROID failed for a direct Qiyu swapchain image");
 		return false;
 	}
-	const EGLint linear_image_attributes[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
-	const EGLint srgb_image_attributes[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_GL_COLORSPACE_KHR,
-	                                        EGL_GL_COLORSPACE_SRGB_KHR, EGL_NONE};
+	const EGLint image_attributes[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
 	DirectTexture image{};
 	image.egl_image = g_runtime.create_image(display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, client_buffer,
-	                                         srgb ? srgb_image_attributes : linear_image_attributes);
+	                                         image_attributes);
 	if (image.egl_image == EGL_NO_IMAGE_KHR) {
 		U_LOG_E("eglCreateImageKHR failed for a direct Qiyu swapchain image: 0x%x", eglGetError());
 		return false;
@@ -779,7 +763,6 @@ get_direct_texture(EGLDisplay display, AHardwareBuffer *buffer, bool srgb, GLuin
 
 	AHardwareBuffer_acquire(buffer);
 	image.buffer = buffer;
-	image.srgb = srgb;
 	*out_texture = image.texture;
 	g_runtime.direct_textures.emplace(buffer, image);
 	return true;
@@ -894,7 +877,7 @@ call_submit_direct_frame(
     JNIEnv *env, EGLDisplay display, const OutputPacket &packet, const FrameSnapshot &snapshot, float delta_time)
 {
 	GLuint texture = 0;
-	if (env == nullptr || !get_direct_texture(display, packet.direct_buffer, packet.srgb, &texture)) {
+	if (env == nullptr || !get_direct_texture(display, packet.direct_buffer, &texture)) {
 		return false;
 	}
 
@@ -1575,7 +1558,7 @@ driver_prepare_output_slot(int32_t slot_index, VkCommandBuffer cmd)
 
 bool
 driver_submit_output_packet(
-    int32_t slot_index, int64_t frame_id, bool direct, AHardwareBuffer *direct_buffer, bool srgb, bool flip_y)
+    int32_t slot_index, int64_t frame_id, bool direct, AHardwareBuffer *direct_buffer, bool flip_y)
 {
 	if (slot_index < 0 || static_cast<size_t>(slot_index) >= kOutputSlotCount) {
 		return false;
@@ -1678,7 +1661,6 @@ driver_submit_output_packet(
 				packet.vk_fence = queued_vk_fence;
 				packet.direct = direct;
 				packet.direct_buffer = direct_buffer;
-				packet.srgb = srgb;
 				packet.flip_y = flip_y;
 				packet.snapshot = *snapshot;
 				g_runtime.output_queue.push_back(packet);
@@ -1722,7 +1704,7 @@ driver_submit_output_packet(
 bool
 driver_submit_output_slot(int32_t slot_index, int64_t frame_id)
 {
-	return driver_submit_output_packet(slot_index, frame_id, false, nullptr, false, false);
+	return driver_submit_output_packet(slot_index, frame_id, false, nullptr, false);
 }
 
 bool
@@ -1747,22 +1729,19 @@ driver_submit_direct_projection(
 		return reject("invalid swapchain, image index, or format");
 	}
 	const bool srgb = format == VK_FORMAT_R8G8B8A8_SRGB;
-	bool egl_srgb_image_available = false;
 
 	qiyu_DeviceInfo device_info{};
 	{
 		std::lock_guard<std::mutex> lock(g_runtime.mutex);
-		egl_srgb_image_available = g_runtime.egl_srgb_image_available;
-		if (!g_runtime.output_initialized || g_runtime.image_target_texture_storage == nullptr ||
-		    (srgb && !egl_srgb_image_available)) {
-			return reject("output is unavailable or requested color space is unsupported");
+		if (!g_runtime.output_initialized || g_runtime.image_target_texture_storage == nullptr) {
+			return reject("Qiyu output is unavailable");
 		}
 		device_info = g_runtime.device_info;
 	}
 	static bool logged_direct_path_colorspace = false;
 	if (!logged_direct_path_colorspace) {
-		U_LOG_W("DIRECT_PATH_COLORSPACE: VkFormat=%d srgb=%d egl_srgb_available=%d",
-		        static_cast<int>(format), srgb, egl_srgb_image_available);
+		U_LOG_W("DIRECT_PATH_COLORSPACE: VkFormat=%d srgb=%d; EGLImage uses the default colorspace",
+		        static_cast<int>(format), srgb);
 		logged_direct_path_colorspace = true;
 	}
 
@@ -1855,7 +1834,7 @@ driver_submit_direct_projection(
 		return reject("could not retain swapchain image in the Qiyu output slot");
 	}
 
-	if (!driver_submit_output_packet(slot_index, frame_id, true, buffer, srgb, flip_y)) {
+	if (!driver_submit_output_packet(slot_index, frame_id, true, buffer, flip_y)) {
 		return reject("could not queue direct frame for Qiyu");
 	}
 	return true;

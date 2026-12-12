@@ -41,6 +41,7 @@
 #ifdef XRT_BUILD_DRIVER_QIYU
 #include "qiyu/qiyu_interface.h"
 #include "util/comp_swapchain.h"
+#include "xrt/xrt_allocation_collection.h"
 #endif
 
 #ifdef XRT_FEATURE_WINDOW_PEEK
@@ -1451,6 +1452,17 @@ dispatch_compute(struct comp_renderer *r,
 
 #if defined(XRT_BUILD_DRIVER_QIYU) && defined(XRT_BUILD_QIYU_DIRECT_SUBMIT)
 static bool
+qiyu_get_swapchain_create_info(struct xrt_swapchain *swapchain, struct xrt_swapchain_create_info *out_info)
+{
+	if (swapchain == NULL) {
+		return false;
+	}
+
+	struct xrt_allocation_collection *xac = comp_swapchain(swapchain)->base.xac;
+	return xac != NULL && xrt_allocation_collection_get_swapchain_info(xac, out_info) == XRT_SUCCESS;
+}
+
+static bool
 qiyu_color_scale_bias_is_identity(const struct xrt_layer_data *data)
 {
 	const float epsilon = 0.00001f;
@@ -1501,11 +1513,11 @@ qiyu_direct_projection_is_eligible(struct comp_compositor *c,
 				uint32_t width = 0;
 				uint32_t height = 0;
 				uint32_t array_size = 0;
-				if (swapchain != NULL) {
-					const struct xrt_swapchain_create_info *info = &comp_swapchain((struct xrt_swapchain *)swapchain)->vkic.info;
-					width = info->width;
-					height = info->height;
-					array_size = info->array_size;
+				struct xrt_swapchain_create_info info;
+				if (qiyu_get_swapchain_create_info((struct xrt_swapchain *)swapchain, &info)) {
+					width = info.width;
+					height = info.height;
+					array_size = info.array_size;
 				}
 				U_LOG_W("Qiyu direct reject views: sc0=%p sc1=%p image_count=%u image_size=%ux%u array_size=%u "
 				        "left=(image=%u array=%u rect=%d,%d,%d,%d norm=%.5f,%.5f,%.5f,%.5f) "
@@ -1593,7 +1605,12 @@ qiyu_direct_projection_is_eligible(struct comp_compositor *c,
 
 	*out_swapchain = layer->sc_array[0];
 	*out_image_index = left->sub.image_index;
-	*out_format = comp_swapchain(layer->sc_array[0])->vkic.info.format;
+	struct xrt_swapchain_create_info swapchain_info;
+	if (!qiyu_get_swapchain_create_info(layer->sc_array[0], &swapchain_info)) {
+		*out_reason = "swapchain allocation metadata is unavailable";
+		return false;
+	}
+	*out_format = swapchain_info.format;
 	out_fovs[0] = left->fov;
 	out_fovs[1] = right->fov;
 	*out_flip_y = layer->data.flip_y;
