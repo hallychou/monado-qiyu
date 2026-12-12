@@ -240,14 +240,18 @@ compositor_predict_frame(struct xrt_compositor *xc,
 
 #ifdef XRT_BUILD_DRIVER_QIYU
 	int64_t qiyu_pipeline_offset_ns = 0;
-#if !defined(XRT_BUILD_QIYU_DIRECT_SUBMIT)
+#if defined(XRT_BUILD_QIYU_DIRECT_SUBMIT)
+	if (!c->debug.atw_off) {
+		qiyu_pipeline_offset_ns = 12LL * 1000LL * 1000LL;
+	}
+#else
 	qiyu_pipeline_offset_ns = 12LL * 1000LL * 1000LL;
+#endif
 	if (predicted_display_time_ns > INT64_MAX - qiyu_pipeline_offset_ns) {
 		COMP_ERROR(c, "Qiyu predicted display time overflows after pipeline offset");
 		return XRT_ERROR_INVALID_ARGUMENT;
 	}
 	predicted_display_time_ns += qiyu_pipeline_offset_ns;
-#endif
 
 	int64_t qiyu_present_to_display_offset_ns = 0;
 	if (!qiyu_driver_capture_frame(frame_id, desired_present_time_ns, c->frame_interval_ns,

@@ -1672,14 +1672,23 @@ comp_renderer_draw(struct comp_renderer *r)
 #if defined(XRT_BUILD_DRIVER_QIYU) && defined(XRT_BUILD_QIYU_DIRECT_SUBMIT)
 	const bool qiyu_direct_output_enabled = qiyu_driver_output_enabled();
 	const bool qiyu_has_no_acquired_buffer = r->acquired_buffer < 0;
-	const int qiyu_direct_gate = (qiyu_direct_output_enabled ? 2 : 0) | (qiyu_has_no_acquired_buffer ? 1 : 0);
+	const bool qiyu_timewarp_disabled = c->debug.atw_off;
+	const int qiyu_direct_gate = (qiyu_direct_output_enabled ? 4 : 0) |
+	                             (qiyu_has_no_acquired_buffer ? 2 : 0) | (qiyu_timewarp_disabled ? 1 : 0);
 	static int last_qiyu_direct_gate = -1;
 	if (qiyu_direct_gate != last_qiyu_direct_gate) {
-		U_LOG_W("Qiyu direct-submit gate: output_enabled=%d acquired_buffer=%d",
-		        qiyu_direct_output_enabled, r->acquired_buffer);
+		U_LOG_W("Qiyu direct-submit gate: output_enabled=%d acquired_buffer=%d timewarp_disabled=%d",
+		        qiyu_direct_output_enabled, r->acquired_buffer, qiyu_timewarp_disabled);
 		last_qiyu_direct_gate = qiyu_direct_gate;
 	}
-	if (qiyu_has_no_acquired_buffer && qiyu_direct_output_enabled) {
+	if (qiyu_has_no_acquired_buffer && qiyu_direct_output_enabled && !qiyu_timewarp_disabled) {
+		static bool logged_timewarp_fallback = false;
+		if (!logged_timewarp_fallback) {
+			U_LOG_W("Qiyu direct projection skipped to preserve compositor timewarp");
+			logged_timewarp_fallback = true;
+		}
+	}
+	if (qiyu_has_no_acquired_buffer && qiyu_direct_output_enabled && qiyu_timewarp_disabled) {
 		struct xrt_swapchain *swapchain = NULL;
 		uint32_t image_index = 0;
 		VkFormat format = VK_FORMAT_UNDEFINED;
