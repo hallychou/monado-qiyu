@@ -42,3 +42,7 @@ target_link_libraries(
 		aux_shaders
 		aux_allocation
 	)
+
+if(XRT_BUILD_DRIVER_QIYU AND XRT_BUILD_QIYU_DIRECT_SUBMIT)
+	target_compile_definitions(comp_util PRIVATE XRT_BUILD_QIYU_DIRECT_SUBMIT)
+endif()

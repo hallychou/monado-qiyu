@@ -14,6 +14,7 @@
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_session.h"
 #include "xrt/xrt_config_build.h" // IWYU pragma: keep
+#include "xrt/xrt_config_drivers.h"
 #include "xrt/xrt_config_have.h"  // IWYU pragma: keep
 
 #ifdef XR_USE_PLATFORM_XLIB
@@ -53,6 +54,10 @@
 #include "actions/oxr_session_action_context.h"
 #include "actions/oxr_session_attached_actions.h"
 #include "actions/oxr_binding.h"
+
+#ifdef XRT_BUILD_DRIVER_QIYU
+#include "qiyu/qiyu_interface.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -903,6 +908,10 @@ oxr_session_locate_views(struct oxr_logger *log,
 	const uint64_t xdisplay_time =
 	    time_state_ts_to_monotonic_ns(sess->sys->inst->timekeeping, viewLocateInfo->displayTime);
 
+#ifdef XRT_BUILD_DRIVER_QIYU
+	qiyu_driver_begin_openxr_pose_lookup(viewLocateInfo->displayTime);
+#endif
+
 	// The head pose as in the xdev's space, aka XRT_INPUT_GENERIC_HEAD_POSE.
 	struct xrt_space_relation T_xdev_head = XRT_SPACE_RELATION_ZERO;
 
@@ -917,6 +926,9 @@ oxr_session_locate_views(struct oxr_logger *log,
 	    &T_xdev_head,                //
 	    &data);                      //
 	if (ret != XR_SUCCESS) {
+#ifdef XRT_BUILD_DRIVER_QIYU
+		qiyu_driver_end_openxr_pose_lookup();
+#endif
 		if (print) {
 			oxr_slog(&slog, "\n\tReturning invalid poses");
 			oxr_log_slog(log, &slog);
@@ -934,6 +946,9 @@ oxr_session_locate_views(struct oxr_logger *log,
 	    baseSpc,                     //
 	    viewLocateInfo->displayTime, //
 	    &T_base_xdev);               //
+#ifdef XRT_BUILD_DRIVER_QIYU
+	qiyu_driver_end_openxr_pose_lookup();
+#endif
 	if (ret != XR_SUCCESS || T_base_xdev.relation_flags == 0) {
 		if (print) {
 			oxr_slog(&slog, "\n\tReturning invalid poses");
@@ -1170,6 +1185,10 @@ oxr_session_frame_wait(struct oxr_logger *log, struct oxr_session *sess, XrFrame
 	sess->active_wait_frames++;
 	sess->frame_id.waited = frame_id;
 	os_mutex_unlock(&sess->active_wait_frames_lock);
+
+#ifdef XRT_BUILD_DRIVER_QIYU
+	qiyu_driver_set_openxr_frame_time(converted_time, predicted_display_time);
+#endif
 
 	frameState->shouldRender = should_render(sess->state);
 	frameState->predictedDisplayPeriod = predicted_display_period;

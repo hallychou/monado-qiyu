@@ -16,6 +16,7 @@
 
 #include "util/comp_base.h"
 #include "util/comp_semaphore.h"
+#include "xrt/xrt_config_drivers.h"
 #include "xrt/xrt_compositor.h"
 
 
@@ -38,7 +39,26 @@ base_get_swapchain_create_properties(struct xrt_compositor *xc,
                                      const struct xrt_swapchain_create_info *info,
                                      struct xrt_swapchain_create_properties *xsccp)
 {
-	return comp_swapchain_get_create_properties(info, xsccp);
+	xrt_result_t xret = comp_swapchain_get_create_properties(info, xsccp);
+	if (xret != XRT_SUCCESS) {
+		return xret;
+	}
+
+#ifdef XRT_BUILD_DRIVER_QIYU
+	// Keep stereo images available while Qiyu's asynchronous ATW retains submitted images.
+	uint32_t qiyu_minimum_image_count = 4;
+#ifdef XRT_BUILD_QIYU_DIRECT_SUBMIT
+	qiyu_minimum_image_count = 6;
+#endif
+	if (info->array_size == 2 && (info->create & XRT_SWAPCHAIN_CREATE_STATIC_IMAGE) == 0 &&
+	    xsccp->image_count < qiyu_minimum_image_count) {
+		xsccp->image_count = qiyu_minimum_image_count;
+		U_LOG_W("Qiyu stereo swapchain uses %u images to reduce application image-wait stalls",
+		        xsccp->image_count);
+	}
+#endif
+
+	return XRT_SUCCESS;
 }
 
 //! Delegates to code in `comp_swapchain`

@@ -242,7 +242,7 @@ compositor_predict_frame(struct xrt_compositor *xc,
 	int64_t qiyu_pipeline_offset_ns = 0;
 #if defined(XRT_BUILD_QIYU_DIRECT_SUBMIT)
 	if (!c->debug.atw_off) {
-		qiyu_pipeline_offset_ns = 12LL * 1000LL * 1000LL;
+		qiyu_pipeline_offset_ns = 6LL * 1000LL * 1000LL;
 	}
 #else
 	qiyu_pipeline_offset_ns = 12LL * 1000LL * 1000LL;
@@ -378,10 +378,9 @@ compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_handle_t sy
 	c->base.frame_params.one_projection_layer_fast_path = fast_path;
 
 
-	u_graphics_sync_unref(&sync_handle);
-
 	// Do the drawing
-	xrt_result_t xret = comp_renderer_draw(c->r);
+	xrt_result_t xret = comp_renderer_draw(c->r, sync_handle);
+	u_graphics_sync_unref(&sync_handle);
 	if (xret != XRT_SUCCESS) {
 		return xret;
 	}

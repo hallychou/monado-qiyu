@@ -331,9 +331,9 @@ oxr_xrAcquireSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageAcquire
 	XrResult ret = sc->acquire_image(&log, sc, acquireInfo, index);
 	uint_fast64_t call_return_ns = os_monotonic_get_ns();
 	oxr_log(&log,
-	        "Frame timing: api=xrAcquireSwapchainImage size=%ux%u array=%u entry_ns=%" PRIuFAST64
-	        " return_ns=%" PRIuFAST64 " duration_ms=%.3f result=%d",
-	        sc->width, sc->height, sc->array_layer_count, call_entry_ns, call_return_ns,
+	        "Frame timing: api=xrAcquireSwapchainImage size=%ux%u array=%u images=%u"
+	        " entry_ns=%" PRIuFAST64 " return_ns=%" PRIuFAST64 " duration_ms=%.3f result=%d",
+	        sc->width, sc->height, sc->array_layer_count, sc->swapchain->image_count, call_entry_ns, call_return_ns,
 	        (double)(call_return_ns - call_entry_ns) / 1000000.0, ret);
 	if (trace_index < 8) {
 		oxr_log(&log, "Frame trace: xrAcquireSwapchainImage returned %d (index=%u)", ret,
@@ -359,9 +359,9 @@ oxr_xrWaitSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageWaitInfo *
 	XrResult ret = sc->wait_image(&log, sc, waitInfo);
 	uint_fast64_t call_return_ns = os_monotonic_get_ns();
 	oxr_log(&log,
-	        "Frame timing: api=xrWaitSwapchainImage size=%ux%u array=%u entry_ns=%" PRIuFAST64
-	        " return_ns=%" PRIuFAST64 " duration_ms=%.3f result=%d",
-	        sc->width, sc->height, sc->array_layer_count, call_entry_ns, call_return_ns,
+	        "Frame timing: api=xrWaitSwapchainImage size=%ux%u array=%u images=%u"
+	        " entry_ns=%" PRIuFAST64 " return_ns=%" PRIuFAST64 " duration_ms=%.3f result=%d",
+	        sc->width, sc->height, sc->array_layer_count, sc->swapchain->image_count, call_entry_ns, call_return_ns,
 	        (double)(call_return_ns - call_entry_ns) / 1000000.0, ret);
 	if (trace_index < 8) {
 		oxr_log(&log, "Frame trace: xrWaitSwapchainImage returned %d", ret);

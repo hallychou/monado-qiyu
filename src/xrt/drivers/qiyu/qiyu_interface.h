@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "xrt/xrt_handles.h"
 #include "xrt/xrt_vulkan_includes.h"
 
 struct vk_bundle;
@@ -64,7 +65,9 @@ qiyu_driver_submit_direct_projection(
     int64_t frame_id,
     VkFormat format,
     const struct xrt_fov *fovs,
-    bool flip_y);
+    bool flip_y,
+    xrt_graphics_sync_handle_t sync_handle,
+    bool *out_no_slot);
 
 void
 qiyu_driver_cancel_output_slot(int32_t slot);
@@ -75,6 +78,19 @@ qiyu_driver_capture_frame(int64_t frame_id,
                           int64_t frame_period_ns,
                           int64_t *inout_predicted_display_time_ns,
                           int64_t *out_present_to_display_offset_ns);
+
+void
+qiyu_driver_set_openxr_frame_time(int64_t app_predicted_display_time_ns,
+                                  int64_t monotonic_predicted_display_time_ns);
+
+void
+qiyu_driver_set_submission_source_frame(int64_t system_frame_id, int64_t app_display_time_ns);
+
+void
+qiyu_driver_begin_openxr_pose_lookup(int64_t app_predicted_display_time_ns);
+
+void
+qiyu_driver_end_openxr_pose_lookup(void);
 
 struct xrt_device *
 qiyu_hmd_create(void);

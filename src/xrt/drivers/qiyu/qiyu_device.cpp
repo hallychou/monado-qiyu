@@ -49,6 +49,8 @@ namespace {
 
 constexpr size_t kSnapshotCount = 16;
 constexpr size_t kOutputSlotCount = QIYU_OUTPUT_SLOT_COUNT;
+constexpr uint64_t kDirectImageRetentionFrames = 4;
+constexpr uint64_t kOutputSlotRetentionFrames = 2;
 constexpr int32_t kInvalidOutputSlot = -1;
 constexpr auto kOutputSlotAcquireTimeout = std::chrono::milliseconds(100);
 
@@ -56,9 +58,22 @@ struct FrameSnapshot
 {
 	int64_t frame_id = -1;
 	int64_t display_time_ns = 0;
+	int64_t app_predicted_display_time_ns = 0;
 	float prediction_ms = 0.0f;
 	qiyu_HeadPoseState head_pose{};
 };
+
+struct PoseLookupContext
+{
+	int64_t app_predicted_display_time_ns = 0;
+	int64_t cached_at_timestamp_ns = 0;
+	int64_t cached_app_predicted_display_time_ns = 0;
+	qiyu_HeadPoseState cached_pose{};
+	bool use_frame_snapshot = false;
+	bool cached_pose_valid = false;
+};
+
+thread_local PoseLookupContext g_pose_lookup_context;
 
 enum class OutputSlotState
 {
@@ -91,6 +106,12 @@ struct DirectImageUse
 	uint32_t image_index = 0;
 };
 
+struct RetainedDirectImageUse
+{
+	DirectImageUse use{};
+	uint64_t release_after_accepted_frame = 0;
+};
+
 struct DirectTexture
 {
 	AHardwareBuffer *buffer = nullptr;
@@ -112,6 +133,7 @@ struct OutputPacket
 	int32_t slot = kInvalidOutputSlot;
 	int64_t frame_id = -1;
 	int fence_fd = -1;
+	int source_fence_fd = -1;
 	VkFence vk_fence = VK_NULL_HANDLE;
 	bool used_cpu_fence = false;
 	bool direct = false;
@@ -119,6 +141,19 @@ struct OutputPacket
 	bool flip_y = false;
 	FrameSnapshot snapshot{};
 };
+
+void
+close_output_packet_fds(OutputPacket &packet)
+{
+	if (packet.fence_fd >= 0) {
+		close(packet.fence_fd);
+		packet.fence_fd = -1;
+	}
+	if (packet.source_fence_fd >= 0) {
+		close(packet.source_fence_fd);
+		packet.source_fence_fd = -1;
+	}
+}
 
 struct Runtime
 {
@@ -175,7 +210,7 @@ struct Runtime
 	bool first_output_packet_received = false;
 	bool gl_semaphore_available = false;
 	bool gl_semaphore_fd_available = false;
-	uint64_t last_output_slot_timeout_log_ns = 0;
+	uint64_t last_output_slot_drop_log_ns = 0;
 	uint64_t last_stale_output_log_ns = 0;
 	OutputWorkerStage output_worker_stage = OutputWorkerStage::Idle;
 	OutputWorkerStage fence_worker_stage = OutputWorkerStage::Idle;
@@ -614,14 +649,13 @@ destroy_output_gl(EGLDisplay display)
 }
 
 bool
-create_output_gl(EGLDisplay display, EGLint egl_major, EGLint egl_minor, bool *out_native_fence_sync)
+create_output_gl(EGLDisplay display, bool *out_native_fence_sync)
 {
 	*out_native_fence_sync = false;
 	const char *extensions = eglQueryString(display, EGL_EXTENSIONS);
 	const bool has_native_buffer = has_egl_extension(extensions, "EGL_ANDROID_image_native_buffer");
 	const bool has_native_fence = has_egl_extension(extensions, "EGL_ANDROID_native_fence_sync");
 	const bool has_khr_wait_sync = has_egl_extension(extensions, "EGL_KHR_wait_sync");
-	const bool has_core_wait_sync = egl_major > 1 || (egl_major == 1 && egl_minor >= 5);
 	const char *gl_extensions = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
 	g_runtime.gl_semaphore_available = has_egl_extension(gl_extensions, "GL_EXT_semaphore");
 	g_runtime.gl_semaphore_fd_available = has_egl_extension(gl_extensions, "GL_EXT_semaphore_fd");
@@ -652,14 +686,11 @@ create_output_gl(EGLDisplay display, EGLint egl_major, EGLint egl_minor, bool *o
 	g_runtime.create_sync = nullptr;
 	g_runtime.wait_sync = nullptr;
 	g_runtime.destroy_sync = nullptr;
-	if (has_native_fence && (has_khr_wait_sync || has_core_wait_sync)) {
+	if (has_native_fence && has_khr_wait_sync) {
 		g_runtime.create_sync =
 		    reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(eglGetProcAddress("eglCreateSyncKHR"));
-		g_runtime.wait_sync = reinterpret_cast<PFNEGLWAITSYNCKHRPROC>(
-		    eglGetProcAddress(has_khr_wait_sync ? "eglWaitSyncKHR" : "eglWaitSync"));
-		if (g_runtime.wait_sync == nullptr && has_core_wait_sync) {
-			g_runtime.wait_sync = reinterpret_cast<PFNEGLWAITSYNCKHRPROC>(eglGetProcAddress("eglWaitSync"));
-		}
+		g_runtime.wait_sync =
+		    reinterpret_cast<PFNEGLWAITSYNCKHRPROC>(eglGetProcAddress("eglWaitSyncKHR"));
 		g_runtime.destroy_sync =
 		    reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(eglGetProcAddress("eglDestroySyncKHR"));
 	}
@@ -769,7 +800,7 @@ get_direct_texture(EGLDisplay display, AHardwareBuffer *buffer, GLuint *out_text
 }
 
 bool
-wait_for_vulkan(EGLDisplay display, int *fence_fd)
+wait_for_egl_sync_fd(EGLDisplay display, int *fence_fd)
 {
 	if (*fence_fd < 0 || g_runtime.create_sync == nullptr || g_runtime.wait_sync == nullptr ||
 	    g_runtime.destroy_sync == nullptr) {
@@ -781,14 +812,14 @@ wait_for_vulkan(EGLDisplay display, int *fence_fd)
 	if (sync == EGL_NO_SYNC_KHR) {
 		close(*fence_fd);
 		*fence_fd = -1;
-		U_LOG_E("eglCreateSyncKHR failed to import the Vulkan fence: 0x%x", eglGetError());
+		U_LOG_E("eglCreateSyncKHR failed to import a native fence: 0x%x", eglGetError());
 		return false;
 	}
 	*fence_fd = -1;
 	const EGLBoolean waited = g_runtime.wait_sync(display, sync, 0);
 	g_runtime.destroy_sync(display, sync);
 	if (waited != EGL_TRUE) {
-		U_LOG_E("eglWaitSyncKHR failed for the Vulkan output fence: 0x%x", eglGetError());
+		U_LOG_E("eglWaitSyncKHR failed for a native fence: 0x%x", eglGetError());
 		return false;
 	}
 	return true;
@@ -816,6 +847,55 @@ bool
 native_fence_is_signaled(int fence_fd)
 {
 	return wait_for_native_fence_fd(fence_fd, 0);
+}
+
+bool
+output_packet_fences_are_signaled(const OutputPacket &packet)
+{
+	return (packet.used_cpu_fence || native_fence_is_signaled(packet.fence_fd)) &&
+	       (!packet.direct || native_fence_is_signaled(packet.source_fence_fd));
+}
+
+bool
+wait_for_frame_sync(EGLDisplay display, int *fence_fd)
+{
+	if (*fence_fd < 0) {
+		return true;
+	}
+
+	if (g_runtime.create_sync != nullptr && g_runtime.wait_sync != nullptr &&
+	    g_runtime.destroy_sync != nullptr) {
+		const int fallback_fd = dup(*fence_fd);
+		if (fallback_fd < 0) {
+			U_LOG_E("Could not duplicate a Qiyu frame sync fence for fallback waiting: %s",
+			        strerror(errno));
+		}
+		if (wait_for_egl_sync_fd(display, fence_fd)) {
+			if (fallback_fd >= 0) {
+				close(fallback_fd);
+			}
+			return true;
+		}
+		if (fallback_fd >= 0) {
+			const bool ready =
+			    wait_for_native_fence_fd(fallback_fd, static_cast<int>(kOutputSlotAcquireTimeout.count()));
+			close(fallback_fd);
+			if (ready) {
+				return true;
+			}
+			U_LOG_E("Timed out waiting for a Qiyu frame sync fence after EGL wait failed");
+		}
+		return false;
+	}
+
+	const int fd = *fence_fd;
+	*fence_fd = -1;
+	const bool ready = wait_for_native_fence_fd(fd, static_cast<int>(kOutputSlotAcquireTimeout.count()));
+	close(fd);
+	if (!ready) {
+		U_LOG_E("Timed out waiting for a Qiyu frame sync fence");
+	}
+	return ready;
 }
 
 bool
@@ -957,8 +1037,13 @@ qiyu_fence_worker()
 			g_runtime.fence_worker_frame_id = -1;
 		}
 		release_direct_image_use(released_direct_use);
-		if (!queued_ready_packet && packet.fence_fd >= 0) {
-			close(packet.fence_fd);
+		if (!queued_ready_packet) {
+			close_output_packet_fds(packet);
+		} else {
+			static bool logged_first_ready_packet = false;
+			if (!logged_first_ready_packet) {
+				logged_first_ready_packet = true;
+			}
 		}
 		if (!fence_ready) {
 			U_LOG_E("Could not wait for Qiyu output frame %lld before submission",
@@ -1035,6 +1120,8 @@ qiyu_worker(ANativeWindow *window)
 	if (started) {
 		int32_t previous_slot = kInvalidOutputSlot;
 		int32_t older_slot = kInvalidOutputSlot;
+		std::deque<RetainedDirectImageUse> retained_direct_uses;
+		uint64_t accepted_frame_sequence = 0;
 		uint64_t last_update_ns = 0;
 		uint64_t last_submit_failure_log_ns = 0;
 		uint32_t stale_frames_dropped_since_log = 0;
@@ -1061,15 +1148,12 @@ qiyu_worker(ANativeWindow *window)
 				} else {
 					while (g_runtime.ready_output_queue.size() > 1) {
 						const OutputPacket &stale_packet = g_runtime.ready_output_queue.front();
-						if (!stale_packet.used_cpu_fence &&
-						    !native_fence_is_signaled(stale_packet.fence_fd)) {
+						if (!output_packet_fences_are_signaled(stale_packet)) {
 							break;
 						}
 						OutputPacket discarded = stale_packet;
 						g_runtime.ready_output_queue.pop_front();
-						if (discarded.fence_fd >= 0) {
-							close(discarded.fence_fd);
-						}
+						close_output_packet_fds(discarded);
 						OutputSlot &stale_slot = g_runtime.output_slots[discarded.slot];
 						stale_slot.state = OutputSlotState::Free;
 						if (stale_slot.direct_use.swapchain != nullptr) {
@@ -1114,8 +1198,7 @@ qiyu_worker(ANativeWindow *window)
 
 			if (initialize_output) {
 				bool native_fence_sync_available = false;
-				const bool output_created =
-				    create_output_gl(display, egl_major, egl_minor, &native_fence_sync_available);
+				const bool output_created = create_output_gl(display, &native_fence_sync_available);
 				U_LOG_W("Qiyu GLES output initialization returned %d", output_created);
 				{
 					std::lock_guard<std::mutex> lock(g_runtime.mutex);
@@ -1128,8 +1211,10 @@ qiyu_worker(ANativeWindow *window)
 				continue;
 			}
 
-			const bool fence_ready =
-			    packet.fence_fd < 0 || wait_for_vulkan(display, &packet.fence_fd);
+			const bool source_fence_ready =
+			    !packet.direct || wait_for_frame_sync(display, &packet.source_fence_fd);
+			const bool fence_ready = source_fence_ready &&
+			                         (packet.fence_fd < 0 || wait_for_frame_sync(display, &packet.fence_fd));
 			{
 				std::lock_guard<std::mutex> lock(g_runtime.mutex);
 				g_runtime.output_worker_stage =
@@ -1140,9 +1225,10 @@ qiyu_worker(ANativeWindow *window)
 				}
 			}
 			bool submitted = false;
+			float submitted_delta_time = 0.0f;
 			if (snapshot.frame_id == packet.frame_id && fence_ready) {
 				const uint64_t now_ns = os_monotonic_get_ns();
-				const float delta_time =
+				submitted_delta_time =
 				    last_update_ns == 0 ? 0.0f
 				                        : static_cast<float>(now_ns - last_update_ns) / 1000000000.0f;
 				last_update_ns = now_ns;
@@ -1151,8 +1237,8 @@ qiyu_worker(ANativeWindow *window)
 					submitted =
 					    packet.direct
 					        ? call_submit_direct_frame(scoped_env.get(), display, packet, snapshot,
-					                                   delta_time)
-					        : call_submit_frame(scoped_env.get(), packet, snapshot, delta_time);
+					                                   submitted_delta_time)
+					        : call_submit_frame(scoped_env.get(), packet, snapshot, submitted_delta_time);
 				}
 				{
 					std::lock_guard<std::mutex> lock(g_runtime.mutex);
@@ -1166,16 +1252,14 @@ qiyu_worker(ANativeWindow *window)
 					last_submit_failure_log_ns = now_ns;
 				}
 			} else {
-				U_LOG_E("Could not find the matching Qiyu frame snapshot or wait for its Vulkan fence");
+				U_LOG_E("Could not match the Qiyu frame snapshot or wait for its producer/output fence");
 			}
-			if (packet.fence_fd >= 0) {
-				close(packet.fence_fd);
-			}
+			close_output_packet_fds(packet);
 
 			bool log_first_submitted = false;
-			bool released_slot = false;
 			DirectImageUse released_direct_uses[2]{};
 			size_t released_direct_use_count = 0;
+			DirectImageUse delayed_direct_use{};
 			{
 				std::lock_guard<std::mutex> lock(g_runtime.mutex);
 				OutputSlot &slot = g_runtime.output_slots[packet.slot];
@@ -1188,12 +1272,8 @@ qiyu_worker(ANativeWindow *window)
 					if (older_slot != kInvalidOutputSlot && older_slot != packet.slot) {
 						OutputSlot &retired_slot = g_runtime.output_slots[older_slot];
 						retired_slot.state = OutputSlotState::Free;
-						// Qiyu exposes no completion fence; retain source images for two later
-						// accepted frames.
-						released_direct_uses[released_direct_use_count++] =
-						    retired_slot.direct_use;
+						delayed_direct_use = retired_slot.direct_use;
 						retired_slot.direct_use = {};
-						released_slot = true;
 					}
 					older_slot = previous_slot;
 					previous_slot = packet.slot;
@@ -1202,15 +1282,33 @@ qiyu_worker(ANativeWindow *window)
 					slot.state = OutputSlotState::Free;
 					released_direct_uses[released_direct_use_count++] = slot.direct_use;
 					slot.direct_use = {};
-					released_slot = true;
 				}
 			}
 			for (size_t i = 0; i < released_direct_use_count; ++i) {
 				release_direct_image_use(released_direct_uses[i]);
 			}
-			if (released_slot) {
-				g_runtime.condition.notify_all();
+			if (submitted) {
+				++accepted_frame_sequence;
+				if (delayed_direct_use.swapchain != nullptr) {
+					static bool logged_direct_retention = false;
+					if (!logged_direct_retention) {
+						U_LOG_W("Qiyu direct source images retained for %llu accepted frames",
+						        static_cast<unsigned long long>(kDirectImageRetentionFrames));
+						logged_direct_retention = true;
+					}
+					retained_direct_uses.push_back(
+					    {delayed_direct_use,
+					     accepted_frame_sequence + kDirectImageRetentionFrames - kOutputSlotRetentionFrames});
+				}
+				while (!retained_direct_uses.empty() &&
+				       retained_direct_uses.front().release_after_accepted_frame <= accepted_frame_sequence) {
+					release_direct_image_use(retained_direct_uses.front().use);
+					retained_direct_uses.pop_front();
+				}
+			} else {
+				release_direct_image_use(delayed_direct_use);
 			}
+			g_runtime.condition.notify_all();
 			if (log_first_submitted) {
 				U_LOG_I("Qiyu accepted the first %s frame (frame id %lld)",
 				        packet.direct ? "direct" : "composed", static_cast<long long>(packet.frame_id));
@@ -1234,15 +1332,17 @@ qiyu_worker(ANativeWindow *window)
 				U_LOG_E("Qiyu SDK failed to end VR");
 			}
 		}
+		for (RetainedDirectImageUse &retained : retained_direct_uses) {
+			release_direct_image_use(retained.use);
+		}
+		retained_direct_uses.clear();
 		{
 			std::lock_guard<std::mutex> lock(g_runtime.mutex);
 			pending_ready_packets.swap(g_runtime.ready_output_queue);
 			g_runtime.previous_in_flight_slot = kInvalidOutputSlot;
 		}
 		for (OutputPacket &packet : pending_ready_packets) {
-			if (packet.fence_fd >= 0) {
-				close(packet.fence_fd);
-			}
+			close_output_packet_fds(packet);
 			if (packet.vk_fence != VK_NULL_HANDLE) {
 				wait_for_vulkan_fence(g_runtime.output_vk, packet.vk_fence);
 			}
@@ -1420,12 +1520,16 @@ driver_output_enabled(void)
 }
 
 int32_t
-driver_acquire_output_slot(void)
+driver_acquire_output_slot(bool *out_no_slot)
 {
+	if (out_no_slot != nullptr) {
+		*out_no_slot = false;
+	}
 	std::unique_lock<std::mutex> lock(g_runtime.mutex);
 	if (!g_runtime.start_succeeded || !g_runtime.output_initialized) {
 		return kInvalidOutputSlot;
 	}
+
 	const auto reserve_free_slot = [] {
 		for (size_t i = 0; i < g_runtime.output_slots.size(); ++i) {
 			OutputSlot &slot = g_runtime.output_slots[i];
@@ -1439,53 +1543,46 @@ driver_acquire_output_slot(void)
 	};
 	uint32_t acquired_slot = reserve_free_slot();
 	DirectImageUse released_direct_use{};
-	bool timed_out = false;
-	const auto deadline = std::chrono::steady_clock::now() + kOutputSlotAcquireTimeout;
-	while (acquired_slot == kOutputSlotCount && !g_runtime.stop_requested &&
-	       g_runtime.start_succeeded && g_runtime.output_initialized) {
-		if (!g_runtime.ready_output_queue.empty()) {
-			const OutputPacket &stale_packet = g_runtime.ready_output_queue.front();
-			if (stale_packet.used_cpu_fence || native_fence_is_signaled(stale_packet.fence_fd)) {
-				OutputPacket discarded = stale_packet;
-				g_runtime.ready_output_queue.pop_front();
-				if (discarded.fence_fd >= 0) {
-					close(discarded.fence_fd);
-				}
-				OutputSlot &slot = g_runtime.output_slots[discarded.slot];
-				released_direct_use = slot.direct_use;
-				slot.direct_use = {};
-				slot.state = OutputSlotState::Reserved;
-				slot.generation = g_runtime.output_generation;
-				acquired_slot = static_cast<uint32_t>(discarded.slot);
-				break;
-			}
+	if (acquired_slot == kOutputSlotCount && !g_runtime.ready_output_queue.empty()) {
+		const OutputPacket &stale_packet = g_runtime.ready_output_queue.front();
+		if (output_packet_fences_are_signaled(stale_packet)) {
+			OutputPacket discarded = stale_packet;
+			g_runtime.ready_output_queue.pop_front();
+			close_output_packet_fds(discarded);
+			OutputSlot &slot = g_runtime.output_slots[discarded.slot];
+			released_direct_use = slot.direct_use;
+			slot.direct_use = {};
+			slot.state = OutputSlotState::Reserved;
+			slot.generation = g_runtime.output_generation;
+			acquired_slot = static_cast<uint32_t>(discarded.slot);
 		}
-
-		if (g_runtime.condition.wait_until(lock, deadline) == std::cv_status::timeout) {
-			acquired_slot = reserve_free_slot();
-			if (acquired_slot == kOutputSlotCount) {
-				timed_out = true;
-				break;
-			}
-			break;
-		}
-		acquired_slot = reserve_free_slot();
 	}
 
-	bool log_timeout = false;
-	if (timed_out) {
+	const bool no_slot = acquired_slot == kOutputSlotCount && !g_runtime.stop_requested &&
+	                     g_runtime.start_succeeded && g_runtime.output_initialized;
+	bool log_no_slot = false;
+	if (no_slot) {
 		const uint64_t now_ns = os_monotonic_get_ns();
-		if (now_ns - g_runtime.last_output_slot_timeout_log_ns >= 1000000000) {
-			g_runtime.last_output_slot_timeout_log_ns = now_ns;
-			log_timeout = true;
+		if (now_ns - g_runtime.last_output_slot_drop_log_ns >= 1000000000) {
+			g_runtime.last_output_slot_drop_log_ns = now_ns;
+			log_no_slot = true;
 		}
 	}
 	lock.unlock();
 	release_direct_image_use(released_direct_use);
-
-	if (log_timeout) {
-		U_LOG_E("Timed out waiting for a free Qiyu output slot; skipping the frame");
+	if (no_slot) {
+		if (out_no_slot != nullptr) {
+			*out_no_slot = true;
+		}
+		if (log_no_slot) {
+			U_LOG_W("No free Qiyu output slot; skipping the frame");
+		}
+		return kInvalidOutputSlot;
 	}
+	if (acquired_slot == kOutputSlotCount) {
+		g_runtime.condition.notify_all();
+	}
+
 	return acquired_slot == kOutputSlotCount ? kInvalidOutputSlot : static_cast<int32_t>(acquired_slot);
 }
 
@@ -1558,7 +1655,12 @@ driver_prepare_output_slot(int32_t slot_index, VkCommandBuffer cmd)
 
 bool
 driver_submit_output_packet(
-    int32_t slot_index, int64_t frame_id, bool direct, AHardwareBuffer *direct_buffer, bool flip_y)
+    int32_t slot_index,
+    int64_t frame_id,
+    bool direct,
+    AHardwareBuffer *direct_buffer,
+    bool flip_y,
+    xrt_graphics_sync_handle_t source_fence_fd)
 {
 	if (slot_index < 0 || static_cast<size_t>(slot_index) >= kOutputSlotCount) {
 		return false;
@@ -1662,6 +1764,7 @@ driver_submit_output_packet(
 				packet.direct = direct;
 				packet.direct_buffer = direct_buffer;
 				packet.flip_y = flip_y;
+				packet.source_fence_fd = source_fence_fd;
 				packet.snapshot = *snapshot;
 				g_runtime.output_queue.push_back(packet);
 				if (!g_runtime.first_output_packet_queued) {
@@ -1704,7 +1807,8 @@ driver_submit_output_packet(
 bool
 driver_submit_output_slot(int32_t slot_index, int64_t frame_id)
 {
-	return driver_submit_output_packet(slot_index, frame_id, false, nullptr, false);
+	return driver_submit_output_packet(
+	    slot_index, frame_id, false, nullptr, false, XRT_GRAPHICS_SYNC_HANDLE_INVALID);
 }
 
 bool
@@ -1714,8 +1818,13 @@ driver_submit_direct_projection(
     int64_t frame_id,
     VkFormat format,
     const xrt_fov fovs[2],
-    bool flip_y)
+    bool flip_y,
+    xrt_graphics_sync_handle_t sync_handle,
+    bool *out_no_slot)
 {
+	if (out_no_slot != nullptr) {
+		*out_no_slot = false;
+	}
 	auto reject = [](const char *reason) {
 		static const char *last_reason = nullptr;
 		if (reason != last_reason) {
@@ -1803,9 +1912,20 @@ driver_submit_direct_projection(
 		return reject("swapchain AHardwareBuffer format, layers, or usage is unsupported");
 	}
 
-	const int32_t slot_index = driver_acquire_output_slot();
+	bool no_slot = false;
+	const int32_t slot_index = driver_acquire_output_slot(&no_slot);
 	if (slot_index < 0) {
+		if (out_no_slot != nullptr) {
+			*out_no_slot = no_slot;
+		}
 		return reject("no Qiyu output slot is available");
+	}
+
+	xrt_graphics_sync_handle_t source_fence_fd = u_graphics_sync_ref(sync_handle);
+	if (xrt_graphics_sync_handle_is_valid(sync_handle) &&
+	    !xrt_graphics_sync_handle_is_valid(source_fence_fd)) {
+		driver_cancel_output_slot(slot_index);
+		return reject("could not retain the producer sync fence");
 	}
 
 	DirectImageUse direct_use{};
@@ -1814,6 +1934,7 @@ driver_submit_direct_projection(
 	if (xrt_swapchain_inc_image_use(swapchain, image_index) != XRT_SUCCESS) {
 		xrt_swapchain_reference(&direct_use.swapchain, nullptr);
 		driver_cancel_output_slot(slot_index);
+		u_graphics_sync_unref(&source_fence_fd);
 		return reject("could not retain swapchain image");
 	}
 
@@ -1831,10 +1952,12 @@ driver_submit_direct_projection(
 	if (!retained) {
 		release_direct_image_use(direct_use);
 		driver_cancel_output_slot(slot_index);
+		u_graphics_sync_unref(&source_fence_fd);
 		return reject("could not retain swapchain image in the Qiyu output slot");
 	}
 
-	if (!driver_submit_output_packet(slot_index, frame_id, true, buffer, flip_y)) {
+	if (!driver_submit_output_packet(slot_index, frame_id, true, buffer, flip_y, source_fence_fd)) {
+		u_graphics_sync_unref(&source_fence_fd);
 		return reject("could not queue direct frame for Qiyu");
 	}
 	return true;
@@ -1931,14 +2054,10 @@ driver_stop_vr_locked(bool clear_surface_pause)
 		g_runtime.output_init_complete = false;
 		g_runtime.output_init_succeeded = false;
 		for (OutputPacket &packet : g_runtime.output_queue) {
-			if (packet.fence_fd >= 0) {
-				close(packet.fence_fd);
-			}
+			close_output_packet_fds(packet);
 		}
 		for (OutputPacket &packet : g_runtime.ready_output_queue) {
-			if (packet.fence_fd >= 0) {
-				close(packet.fence_fd);
-			}
+			close_output_packet_fds(packet);
 		}
 		g_runtime.output_queue.clear();
 		g_runtime.ready_output_queue.clear();
@@ -1986,9 +2105,7 @@ driver_destroy_output(void)
 		slots = g_runtime.output_slots;
 		g_runtime.output_slots = {};
 		for (OutputPacket &packet : g_runtime.output_queue) {
-			if (packet.fence_fd >= 0) {
-				close(packet.fence_fd);
-			}
+			close_output_packet_fds(packet);
 		}
 		g_runtime.output_queue.clear();
 		g_runtime.output_vk = nullptr;
@@ -2049,27 +2166,62 @@ hmd_get_pose(xrt_device *, xrt_input_name name, int64_t at_timestamp_ns, xrt_spa
 	*out_relation = {};
 	qiyu_HeadPoseState pose_state{};
 	int64_t selected_delta_ns = INT64_MAX;
+	bool used_snapshot = false;
 	{
 		std::lock_guard<std::mutex> lock(g_runtime.mutex);
-		const FrameSnapshot *best = nullptr;
-		for (const FrameSnapshot &snapshot : g_runtime.snapshots) {
-			if (snapshot.frame_id < 0) {
-				continue;
+		FrameSnapshot *best = nullptr;
+		if (g_pose_lookup_context.cached_pose_valid &&
+		    g_pose_lookup_context.cached_at_timestamp_ns == at_timestamp_ns &&
+		    g_pose_lookup_context.cached_app_predicted_display_time_ns ==
+		        g_pose_lookup_context.app_predicted_display_time_ns) {
+			pose_state = g_pose_lookup_context.cached_pose;
+			used_snapshot = true;
+			for (FrameSnapshot &snapshot : g_runtime.snapshots) {
+				if (snapshot.app_predicted_display_time_ns ==
+				    g_pose_lookup_context.app_predicted_display_time_ns) {
+					best = &snapshot;
+					selected_delta_ns = std::llabs(best->display_time_ns - at_timestamp_ns);
+					break;
+				}
 			}
-			const int64_t delta = std::llabs(snapshot.display_time_ns - at_timestamp_ns);
-			if (delta < selected_delta_ns) {
-				best = &snapshot;
-				selected_delta_ns = delta;
+		} else if (g_pose_lookup_context.use_frame_snapshot &&
+		           g_pose_lookup_context.app_predicted_display_time_ns > 0) {
+			for (FrameSnapshot &snapshot : g_runtime.snapshots) {
+				if (snapshot.app_predicted_display_time_ns ==
+				    g_pose_lookup_context.app_predicted_display_time_ns) {
+					best = &snapshot;
+					break;
+				}
+			}
+			if (best != nullptr) {
+				selected_delta_ns = std::llabs(best->display_time_ns - at_timestamp_ns);
+				pose_state = best->head_pose;
+				used_snapshot = true;
+				g_pose_lookup_context.cached_at_timestamp_ns = at_timestamp_ns;
+				g_pose_lookup_context.cached_app_predicted_display_time_ns =
+				    g_pose_lookup_context.app_predicted_display_time_ns;
+				g_pose_lookup_context.cached_pose = pose_state;
+				g_pose_lookup_context.cached_pose_valid = true;
+			}
+		}
+		if (best == nullptr && !used_snapshot) {
+			for (FrameSnapshot &snapshot : g_runtime.snapshots) {
+				if (snapshot.frame_id < 0) {
+					continue;
+				}
+				const int64_t delta = std::llabs(snapshot.display_time_ns - at_timestamp_ns);
+				if (delta < selected_delta_ns) {
+					best = &snapshot;
+					selected_delta_ns = delta;
+				}
 			}
 		}
 
-		const int64_t snapshot_prediction_delta_ns =
-		    best == nullptr || best->head_pose.expectedDisplayTimeNs == 0
-		        ? INT64_MAX
-		        : std::llabs(static_cast<int64_t>(best->head_pose.expectedDisplayTimeNs) - at_timestamp_ns);
-		if (best != nullptr && selected_delta_ns <= 1000000 && snapshot_prediction_delta_ns <= 1000000) {
+		const bool snapshot_matches_display_time = best != nullptr && selected_delta_ns <= 2000000;
+		if (!used_snapshot && snapshot_matches_display_time) {
 			pose_state = best->head_pose;
-		} else if (g_runtime.initialized) {
+			used_snapshot = true;
+		} else if (!used_snapshot && g_runtime.initialized) {
 			ScopedJNIEnv scoped_env(g_runtime.vm);
 			JNIEnv *env = scoped_env.get();
 			if (env == nullptr) {
@@ -2078,8 +2230,27 @@ hmd_get_pose(xrt_device *, xrt_input_name name, int64_t at_timestamp_ns, xrt_spa
 			const int64_t now_ns = static_cast<int64_t>(os_monotonic_get_ns());
 			const int64_t prediction_offset_ns = at_timestamp_ns > now_ns ? at_timestamp_ns - now_ns : 0;
 			const float prediction_ms = static_cast<float>(prediction_offset_ns) / 1000000.0f;
-			if (!std::isfinite(prediction_ms) || prediction_ms > 1000.0f ||
-			    !predict_head_pose(env, prediction_ms, &pose_state)) {
+			bool prediction_succeeded = false;
+			if (std::isfinite(prediction_ms) && prediction_ms <= 1000.0f) {
+				prediction_succeeded = predict_head_pose(env, prediction_ms, &pose_state);
+				if (prediction_succeeded && g_pose_lookup_context.use_frame_snapshot &&
+				    g_pose_lookup_context.app_predicted_display_time_ns > 0) {
+					FrameSnapshot &snapshot =
+					    g_runtime.snapshots[g_runtime.snapshot_index++ % kSnapshotCount];
+					snapshot.frame_id = -1;
+					snapshot.display_time_ns = at_timestamp_ns;
+					snapshot.app_predicted_display_time_ns =
+					    g_pose_lookup_context.app_predicted_display_time_ns;
+					snapshot.prediction_ms = prediction_ms;
+					snapshot.head_pose = pose_state;
+					g_pose_lookup_context.cached_at_timestamp_ns = at_timestamp_ns;
+					g_pose_lookup_context.cached_app_predicted_display_time_ns =
+					    g_pose_lookup_context.app_predicted_display_time_ns;
+					g_pose_lookup_context.cached_pose = pose_state;
+					g_pose_lookup_context.cached_pose_valid = true;
+				}
+			}
+			if (!prediction_succeeded) {
 				if (best == nullptr) {
 					return XRT_ERROR_POSE_NOT_ACTIVE;
 				}
@@ -2092,7 +2263,7 @@ hmd_get_pose(xrt_device *, xrt_input_name name, int64_t at_timestamp_ns, xrt_spa
 					last_snapshot_fallback_log_ns = now_log_ns;
 				}
 			}
-		} else {
+		} else if (!used_snapshot) {
 			if (best == nullptr) {
 				return XRT_ERROR_POSE_NOT_ACTIVE;
 			}
@@ -2249,7 +2420,7 @@ driver_start_vr_locked(ANativeWindow *window)
 	g_runtime.output_worker_frame_id = -1;
 	g_runtime.fence_worker_stage = OutputWorkerStage::Idle;
 	g_runtime.fence_worker_frame_id = -1;
-	g_runtime.last_output_slot_timeout_log_ns = 0;
+	g_runtime.last_output_slot_drop_log_ns = 0;
 	g_runtime.last_stale_output_log_ns = 0;
 	if (rebuild_output_gl) {
 		g_runtime.output_initialized = false;
@@ -2323,7 +2494,7 @@ qiyu_driver_output_enabled(void)
 extern "C" int32_t
 qiyu_driver_acquire_output_slot(void)
 {
-	return driver_acquire_output_slot();
+	return driver_acquire_output_slot(nullptr);
 }
 
 extern "C" bool
@@ -2358,7 +2529,9 @@ qiyu_driver_submit_direct_projection(
     int64_t frame_id,
     VkFormat format,
     const xrt_fov fovs[2],
-    bool flip_y)
+    bool flip_y,
+    xrt_graphics_sync_handle_t sync_handle,
+    bool *out_no_slot)
 {
 	static bool logged_direct_path_driver_try = false;
 	if (!logged_direct_path_driver_try) {
@@ -2366,7 +2539,8 @@ qiyu_driver_submit_direct_projection(
 		        static_cast<void *>(swapchain), image_index);
 		logged_direct_path_driver_try = true;
 	}
-	const bool result = driver_submit_direct_projection(swapchain, image_index, frame_id, format, fovs, flip_y);
+	const bool result = driver_submit_direct_projection(swapchain, image_index, frame_id, format, fovs, flip_y,
+	                                                    sync_handle, out_no_slot);
 	static bool logged_direct_path_result = false;
 	if (!logged_direct_path_result) {
 		U_LOG_W("DIRECT_PATH_RESULT: ret=%d", result);
@@ -2406,6 +2580,93 @@ qiyu_driver_pause_vr(void)
 		g_runtime.surface_paused = true;
 	}
 	driver_stop_vr_locked(false);
+}
+
+extern "C" void
+qiyu_driver_set_openxr_frame_time(int64_t app_predicted_display_time_ns,
+                                  int64_t monotonic_predicted_display_time_ns)
+{
+	std::lock_guard<std::mutex> lock(g_runtime.mutex);
+	FrameSnapshot *matched = nullptr;
+	if (monotonic_predicted_display_time_ns > 0) {
+		int64_t best_delta_ns = INT64_MAX;
+		for (FrameSnapshot &snapshot : g_runtime.snapshots) {
+			if (snapshot.frame_id < 0 && snapshot.app_predicted_display_time_ns == 0) {
+				continue;
+			}
+			const int64_t delta_ns =
+			    std::llabs(snapshot.display_time_ns - monotonic_predicted_display_time_ns);
+			if (delta_ns < best_delta_ns) {
+				best_delta_ns = delta_ns;
+				matched = &snapshot;
+			}
+		}
+		if (best_delta_ns > 1000000) {
+			matched = nullptr;
+		}
+	}
+
+	if (matched != nullptr) {
+		matched->app_predicted_display_time_ns = app_predicted_display_time_ns;
+	}
+}
+
+extern "C" void
+qiyu_driver_set_submission_source_frame(int64_t system_frame_id, int64_t app_display_time_ns)
+{
+	if (system_frame_id < 0 || app_display_time_ns <= 0) {
+		return;
+	}
+
+	std::lock_guard<std::mutex> lock(g_runtime.mutex);
+	FrameSnapshot *system_snapshot = nullptr;
+	FrameSnapshot *app_snapshot = nullptr;
+	int64_t best_app_delta_ns = INT64_MAX;
+	for (FrameSnapshot &snapshot : g_runtime.snapshots) {
+		if (snapshot.frame_id == system_frame_id) {
+			system_snapshot = &snapshot;
+		}
+		if (snapshot.app_predicted_display_time_ns == 0 &&
+		    snapshot.frame_id < 0) {
+			continue;
+		}
+		const int64_t delta_ns = std::llabs(snapshot.display_time_ns - app_display_time_ns);
+		if (delta_ns < best_app_delta_ns) {
+			best_app_delta_ns = delta_ns;
+			app_snapshot = &snapshot;
+		}
+	}
+
+	if (system_snapshot == nullptr || app_snapshot == nullptr || best_app_delta_ns > 2000000) {
+		static uint32_t source_pose_miss_count = 0;
+		if (++source_pose_miss_count % 72 == 0) {
+			U_LOG_W("Qiyu source pose missing: system_frame=%lld app_display_time_ns=%lld "
+			        "nearest_delta_ms=%.3f",
+			        static_cast<long long>(system_frame_id),
+			        static_cast<long long>(app_display_time_ns),
+			        best_app_delta_ns == INT64_MAX ? -1.0 : best_app_delta_ns / 1000000.0);
+		}
+		return;
+	}
+
+	const FrameSnapshot source_snapshot = *app_snapshot;
+	system_snapshot->head_pose = source_snapshot.head_pose;
+	system_snapshot->app_predicted_display_time_ns = source_snapshot.app_predicted_display_time_ns;
+	system_snapshot->prediction_ms = source_snapshot.prediction_ms;
+}
+
+extern "C" void
+qiyu_driver_begin_openxr_pose_lookup(int64_t app_predicted_display_time_ns)
+{
+	g_pose_lookup_context.app_predicted_display_time_ns = app_predicted_display_time_ns;
+	g_pose_lookup_context.cached_pose_valid = false;
+	g_pose_lookup_context.use_frame_snapshot = true;
+}
+
+extern "C" void
+qiyu_driver_end_openxr_pose_lookup(void)
+{
+	g_pose_lookup_context.use_frame_snapshot = false;
 }
 
 extern "C" bool
@@ -2456,6 +2717,7 @@ qiyu_driver_capture_frame(int64_t frame_id,
 		FrameSnapshot snapshot{};
 		snapshot.frame_id = frame_id;
 		snapshot.display_time_ns = display_time_ns;
+		snapshot.app_predicted_display_time_ns = 0;
 		snapshot.prediction_ms =
 		    display_time_ns > static_cast<int64_t>(now_ns)
 		        ? static_cast<float>(display_time_ns - static_cast<int64_t>(now_ns)) / 1000000.0f
@@ -2521,6 +2783,7 @@ qiyu_driver_capture_frame(int64_t frame_id,
 	FrameSnapshot &snapshot = g_runtime.snapshots[g_runtime.snapshot_index++ % kSnapshotCount];
 	snapshot.frame_id = frame_id;
 	snapshot.display_time_ns = target_display_time_ns;
+	snapshot.app_predicted_display_time_ns = 0;
 	snapshot.prediction_ms = prediction_ms;
 	snapshot.head_pose = head_pose;
 

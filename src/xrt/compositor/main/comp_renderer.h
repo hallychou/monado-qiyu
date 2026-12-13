@@ -12,6 +12,7 @@
 
 #include "xrt/xrt_compiler.h"
 #include "xrt/xrt_defines.h"
+#include "xrt/xrt_handles.h"
 #include "xrt/xrt_vulkan_includes.h"
 
 
@@ -58,7 +59,7 @@ comp_renderer_destroy(struct comp_renderer **ptr_r);
  * @ingroup comp_main
  */
 XRT_CHECK_RESULT xrt_result_t
-comp_renderer_draw(struct comp_renderer *r);
+comp_renderer_draw(struct comp_renderer *r, xrt_graphics_sync_handle_t sync_handle);
 
 void
 comp_renderer_add_debug_vars(struct comp_renderer *self);

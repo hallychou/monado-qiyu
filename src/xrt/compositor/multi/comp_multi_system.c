@@ -11,9 +11,14 @@
  */
 
 #include "xrt/xrt_config_os.h"
+#include "xrt/xrt_config_drivers.h"
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_results.h"
 #include "xrt/xrt_session.h"
+
+#ifdef XRT_BUILD_DRIVER_QIYU
+#include "qiyu/qiyu_interface.h"
+#endif
 
 #include "os/os_time.h"
 #include "os/os_threading.h"
@@ -316,6 +321,13 @@ transfer_layers_locked(struct multi_system_compositor *msc, int64_t display_time
 			break;
 		}
 	}
+
+#ifdef XRT_BUILD_DRIVER_QIYU
+	struct multi_compositor *source_comp = base_comp != NULL ? base_comp : (count > 0 ? array[0] : NULL);
+	if (source_comp != NULL) {
+		qiyu_driver_set_submission_source_frame(system_frame_id, source_comp->delivered.data.display_time_ns);
+	}
+#endif
 
 	bool chroma_key_enabled = msc->chroma_key.curve > 0.f;
 

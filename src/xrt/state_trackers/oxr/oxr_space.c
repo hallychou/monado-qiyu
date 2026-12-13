@@ -8,7 +8,12 @@
  * @ingroup oxr_main
  */
 
+#include "xrt/xrt_config_drivers.h"
 #include "xrt/xrt_space.h"
+
+#ifdef XRT_BUILD_DRIVER_QIYU
+#include "qiyu/qiyu_interface.h"
+#endif
 
 #include "math/m_api.h"
 #include "math/m_space.h"
@@ -369,6 +374,10 @@ oxr_spaces_locate(struct oxr_logger *log,
 		// Convert at_time to monotonic and give to device.
 		uint64_t at_timestamp_ns = time_state_ts_to_monotonic_ns(sys->inst->timekeeping, time);
 
+#ifdef XRT_BUILD_DRIVER_QIYU
+		qiyu_driver_begin_openxr_pose_lookup(time);
+#endif
+
 		// Ask the space overseer to locate the spaces.
 		enum xrt_result xret = xrt_space_overseer_locate_spaces( //
 		    sys->xso,                                            //
@@ -379,6 +388,9 @@ oxr_spaces_locate(struct oxr_logger *log,
 		    spc_count,                                           //
 		    offsets,                                             //
 		    results);                                            //
+#ifdef XRT_BUILD_DRIVER_QIYU
+		qiyu_driver_end_openxr_pose_lookup();
+#endif
 		if (xret != XRT_SUCCESS) {
 			//! @todo  results locationFlags should still be 0. But should this hard fail? goto "Print"?
 			oxr_warn(log, "Failed to locate spaces (%d)", xret);
@@ -508,6 +520,10 @@ oxr_space_locate(
 		// Convert at_time to monotonic and give to device.
 		uint64_t at_timestamp_ns = time_state_ts_to_monotonic_ns(sys->inst->timekeeping, time);
 
+#ifdef XRT_BUILD_DRIVER_QIYU
+		qiyu_driver_begin_openxr_pose_lookup(time);
+#endif
+
 		// Ask the space overseer to locate the spaces.
 		xrt_space_overseer_locate_space( //
 		    sys->xso,                    //
@@ -517,6 +533,9 @@ oxr_space_locate(
 		    xtarget,                     //
 		    &spc->pose,                  //
 		    &result);                    //
+#ifdef XRT_BUILD_DRIVER_QIYU
+		qiyu_driver_end_openxr_pose_lookup();
+#endif
 	}
 
 
@@ -620,6 +639,10 @@ oxr_space_locate_device(struct oxr_logger *log,
 	// Convert at_time to monotonic and give to device.
 	uint64_t at_timestamp_ns = time_state_ts_to_monotonic_ns(sys->inst->timekeeping, time);
 
+#ifdef XRT_BUILD_DRIVER_QIYU
+	qiyu_driver_begin_openxr_pose_lookup(time);
+#endif
+
 	// Ask the space overseer to locate the spaces.
 	xrt_space_overseer_locate_device( //
 	    sys->xso,                     //
@@ -628,6 +651,10 @@ oxr_space_locate_device(struct oxr_logger *log,
 	    at_timestamp_ns,              //
 	    xdev,                         //
 	    out_relation);                //
+
+#ifdef XRT_BUILD_DRIVER_QIYU
+	qiyu_driver_end_openxr_pose_lookup();
+#endif
 
 	return ret;
 }

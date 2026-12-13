@@ -202,6 +202,7 @@ if(XRT_FEATURE_OPENXR_HAND_TRACKING_EXT)
 endif()
 
 if(ANDROID AND XRT_BUILD_DRIVER_QIYU)
+	target_include_directories(st_oxr PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../drivers")
 	target_sources(st_oxr PRIVATE oxr_api_foveation_test_stub.c)
 	target_compile_definitions(st_oxr PRIVATE XRT_FEATURE_OPENXR_FOVEATION_TEST_STUB=1)
 endif()

@@ -5,8 +5,6 @@
 
 #include <android/log.h>
 
-#include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <dlfcn.h>
 #include <mutex>
@@ -434,41 +432,8 @@ native_submit_frame(JNIEnv *env,
 		memcpy(layer.imageCoords.TransformMatrix, identity, sizeof(identity));
 	}
 
-	using Clock = std::chrono::steady_clock;
-	static Clock::time_point timing_window_start = Clock::now();
-	static uint64_t update_total_ns = 0;
-	static uint64_t submit_total_ns = 0;
-	static uint64_t update_max_ns = 0;
-	static uint64_t submit_max_ns = 0;
-	static uint32_t timing_frame_count = 0;
-
-	const auto update_start = Clock::now();
 	update_qiyu_sdk(delta_time);
-	const uint64_t update_ns =
-	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - update_start).count());
-	const auto submit_start = Clock::now();
 	const bool submitted = g_api.submit_frame(frame);
-	const uint64_t submit_ns =
-	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - submit_start).count());
-	update_total_ns += update_ns;
-	submit_total_ns += submit_ns;
-	update_max_ns = std::max(update_max_ns, update_ns);
-	submit_max_ns = std::max(submit_max_ns, submit_ns);
-	++timing_frame_count;
-	if (Clock::now() - timing_window_start >= std::chrono::seconds(1)) {
-		const double frame_count = static_cast<double>(timing_frame_count);
-		__android_log_print(ANDROID_LOG_WARN, "QiyuBridge",
-		                    "Qiyu API timing: frames=%u update_avg/max_ms=%.2f/%.2f submit_avg/max_ms=%.2f/%.2f",
-		                    timing_frame_count, update_total_ns / frame_count / 1000000.0,
-		                    update_max_ns / 1000000.0, submit_total_ns / frame_count / 1000000.0,
-		                    submit_max_ns / 1000000.0);
-		timing_window_start = Clock::now();
-		update_total_ns = 0;
-		submit_total_ns = 0;
-		update_max_ns = 0;
-		submit_max_ns = 0;
-		timing_frame_count = 0;
-	}
 	if (!submitted) {
 		static bool logged_failure = false;
 		if (!logged_failure) {
@@ -540,7 +505,17 @@ native_submit_direct_frame(
 	}
 
 	update_qiyu_sdk(delta_time);
-	return g_api.submit_frame(frame) ? JNI_TRUE : JNI_FALSE;
+	const bool submitted = g_api.submit_frame(frame);
+	if (!submitted) {
+		static bool logged_failure = false;
+		if (!logged_failure) {
+			__android_log_print(ANDROID_LOG_ERROR, "QiyuBridge",
+			                    "qiyu_SubmitFrame rejected a direct frame: texture=%d poseStatus=%d",
+			                    texture, frame.headPoseState.poseStatus);
+			logged_failure = true;
+		}
+	}
+	return submitted ? JNI_TRUE : JNI_FALSE;
 }
 
 jboolean

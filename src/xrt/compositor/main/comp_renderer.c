@@ -1071,7 +1071,7 @@ renderer_submit_qiyu_queue(struct comp_renderer *r, VkCommandBuffer cmd, uint32_
 }
 #endif
 
-static void
+static bool
 renderer_acquire_swapchain_image(struct comp_renderer *r)
 {
 	COMP_TRACE_MARKER();
@@ -1083,7 +1083,7 @@ renderer_acquire_swapchain_image(struct comp_renderer *r)
 
 	if (!renderer_ensure_images_and_renderings(r, false)) {
 		// Not ready yet.
-		return;
+		return false;
 	}
 	ret = comp_target_acquire(r->c->target, &buffer_index);
 
@@ -1095,7 +1095,7 @@ renderer_acquire_swapchain_image(struct comp_renderer *r)
 			COMP_ERROR(r->c,
 			           "renderer_acquire_swapchain_image: comp_target_acquire was out of date, force "
 			           "re-create image and renderings failed. Probably the target disappeared.");
-			return;
+			return false;
 		}
 
 		/* Acquire image again to silence validation error */
@@ -1104,9 +1104,11 @@ renderer_acquire_swapchain_image(struct comp_renderer *r)
 
 	if (ret != VK_SUCCESS) {
 		COMP_ERROR(r->c, "comp_target_acquire: %s", vk_str_result(ret));
+		return false;
 	}
 
 	r->acquired_buffer = buffer_index;
+	return true;
 }
 
 static void
@@ -1187,7 +1189,9 @@ renderer_wait_for_present(struct comp_renderer *r, uint64_t desired_present_time
 		 */
 
 		// Do the acquire
-		renderer_acquire_swapchain_image(r);
+		if (!renderer_acquire_swapchain_image(r)) {
+			return;
+		}
 	}
 
 	// How long did it take?
@@ -1620,7 +1624,7 @@ qiyu_direct_projection_is_eligible(struct comp_compositor *c,
 #endif
 
 XRT_CHECK_RESULT xrt_result_t
-comp_renderer_draw(struct comp_renderer *r)
+comp_renderer_draw(struct comp_renderer *r, xrt_graphics_sync_handle_t sync_handle)
 {
 	COMP_TRACE_MARKER();
 
@@ -1672,23 +1676,14 @@ comp_renderer_draw(struct comp_renderer *r)
 #if defined(XRT_BUILD_DRIVER_QIYU) && defined(XRT_BUILD_QIYU_DIRECT_SUBMIT)
 	const bool qiyu_direct_output_enabled = qiyu_driver_output_enabled();
 	const bool qiyu_has_no_acquired_buffer = r->acquired_buffer < 0;
-	const bool qiyu_timewarp_disabled = c->debug.atw_off;
-	const int qiyu_direct_gate = (qiyu_direct_output_enabled ? 4 : 0) |
-	                             (qiyu_has_no_acquired_buffer ? 2 : 0) | (qiyu_timewarp_disabled ? 1 : 0);
+	const int qiyu_direct_gate = (qiyu_direct_output_enabled ? 2 : 0) | (qiyu_has_no_acquired_buffer ? 1 : 0);
 	static int last_qiyu_direct_gate = -1;
 	if (qiyu_direct_gate != last_qiyu_direct_gate) {
-		U_LOG_W("Qiyu direct-submit gate: output_enabled=%d acquired_buffer=%d timewarp_disabled=%d",
-		        qiyu_direct_output_enabled, r->acquired_buffer, qiyu_timewarp_disabled);
+		U_LOG_W("Qiyu direct-submit gate: output_enabled=%d acquired_buffer=%d",
+		        qiyu_direct_output_enabled, r->acquired_buffer);
 		last_qiyu_direct_gate = qiyu_direct_gate;
 	}
-	if (qiyu_has_no_acquired_buffer && qiyu_direct_output_enabled && !qiyu_timewarp_disabled) {
-		static bool logged_timewarp_fallback = false;
-		if (!logged_timewarp_fallback) {
-			U_LOG_W("Qiyu direct projection skipped to preserve compositor timewarp");
-			logged_timewarp_fallback = true;
-		}
-	}
-	if (qiyu_has_no_acquired_buffer && qiyu_direct_output_enabled && qiyu_timewarp_disabled) {
+	if (qiyu_has_no_acquired_buffer && qiyu_direct_output_enabled) {
 		struct xrt_swapchain *swapchain = NULL;
 		uint32_t image_index = 0;
 		VkFormat format = VK_FORMAT_UNDEFINED;
@@ -1696,6 +1691,7 @@ comp_renderer_draw(struct comp_renderer *r)
 		bool flip_y = false;
 		const char *direct_status = NULL;
 		bool direct_submitted = false;
+		bool direct_no_slot = false;
 		if (qiyu_direct_projection_is_eligible(
 		        c, &swapchain, &image_index, &format, fovs, &flip_y, &direct_status)) {
 			if (!renderer_retire_all_qiyu_frames(r)) {
@@ -1707,7 +1703,8 @@ comp_renderer_draw(struct comp_renderer *r)
 					logged_direct_path_try = true;
 				}
 				direct_submitted = qiyu_driver_submit_direct_projection(
-				    swapchain, image_index, c->frame.rendering.id, format, fovs, flip_y);
+				    swapchain, image_index, c->frame.rendering.id, format, fovs, flip_y, sync_handle,
+				    &direct_no_slot);
 				static bool logged_direct_path_result = false;
 				if (!logged_direct_path_result) {
 					U_LOG_W("DIRECT_PATH_RENDERER_RESULT: ret=%d", direct_submitted);
@@ -1716,6 +1713,12 @@ comp_renderer_draw(struct comp_renderer *r)
 				direct_status = direct_submitted ? "direct projection submitted" :
 				                                  "driver rejected the direct projection";
 			}
+		}
+		if (direct_no_slot) {
+			comp_target_mark_submit_begin(ct, c->frame.rendering.id, os_monotonic_get_ns());
+			comp_target_mark_submit_end(ct, c->frame.rendering.id, os_monotonic_get_ns());
+			comp_frame_clear_locked(&c->frame.rendering);
+			return XRT_SUCCESS;
 		}
 		static const char *last_direct_status = NULL;
 		if (direct_status != last_direct_status) {
@@ -1767,7 +1770,12 @@ comp_renderer_draw(struct comp_renderer *r)
 
 	if (!qiyu_direct_frame && r->acquired_buffer < 0) {
 		// Ensures that renderings are created.
-		renderer_acquire_swapchain_image(r);
+		if (!renderer_acquire_swapchain_image(r)) {
+			comp_target_mark_submit_begin(ct, c->frame.rendering.id, os_monotonic_get_ns());
+			comp_target_mark_submit_end(ct, c->frame.rendering.id, os_monotonic_get_ns());
+			comp_frame_clear_locked(&c->frame.rendering);
+			return XRT_SUCCESS;
+		}
 	}
 
 	comp_target_update_timings(ct);
@@ -1783,6 +1791,12 @@ comp_renderer_draw(struct comp_renderer *r)
 	}
 #endif
 	bool do_timewarp = !c->debug.atw_off;
+#ifdef XRT_BUILD_DRIVER_QIYU
+	if (qiyu_output_enabled) {
+		// Qiyu SubmitFrame performs the final asynchronous timewarp.
+		do_timewarp = false;
+	}
+#endif
 
 	// Consistency check.
 	assert(!fast_path || c->base.layer_accum.layer_count >= 1);

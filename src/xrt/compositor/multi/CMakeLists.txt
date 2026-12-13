@@ -15,3 +15,7 @@ target_link_libraries(
 	PUBLIC xrt-interfaces comp_includes
 	PRIVATE aux_util aux_os
 	)
+
+if(ANDROID AND XRT_BUILD_DRIVER_QIYU)
+	target_include_directories(comp_multi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../drivers")
+endif()

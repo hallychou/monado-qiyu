@@ -42,7 +42,7 @@ option(
 	)
 option(
 	XRT_BUILD_QIYU_DIRECT_SUBMIT
-	"Enable experimental direct Qiyu frame submission (bypasses the compositor color-conversion path)."
+	"Enable direct Qiyu projection submission (bypasses compositor output and timewarp)."
 	OFF
 	)
 if(NOT WIN32 AND NOT ANDROID)
